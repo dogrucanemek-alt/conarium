@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.3.10 - the Postgres gate no longer waits on a literal that does not close
+
+A fuzz run found 181 bytes that held the Postgres gate for over 50 seconds: an
+escape string (`E'`) with no closing quote, followed by a select list.
+pgsql-ast-parser's lexer retries its escape-string pattern in every combination
+before it reports the error, and each whitespace character after the opener
+about doubles that work. A `$$` block that does not close does the same.
+Parsing is synchronous, so the process answered nobody for that time, and any
+client allowed to call `query` could send the text. The MSSQL and Oracle gates
+denied the same bytes in 8 ms and 4 ms.
+
+The gate now reads the text once before the parser does and denies a statement
+in which a string, an escape string, a `$$` block or a quoted identifier does
+not close. It is a policy deny, as before. Its reason names the literal and its
+offset, where it used to carry the parser's line and column. The 181 bytes are
+denied in under 1 ms. The Postgres connector makes the same check on text it is
+handed directly.
+
+The gate also denies a statement longer than 8,192 characters. The parser's
+time grows faster than the text on well-formed input too: `SELECT * FROM
+t,t,t,…` took 0.3 s at 4,000 characters, 1.3 s at 8,000, 3.4 s at 16,000 and
+17 s with 1 GB of heap at 32,000. A deployment that sends longer statements
+through the Postgres gate will see them denied. The MSSQL and Oracle gates are
+not changed.
+
+One text that was allowed is now denied: a block comment holding an escape
+string whose last quote is a doubled one, such as `/* E'a''b\' */`. The lexer
+reads that only by the retry this release keeps away from it.
+`LIMITATIONS.md` states the bound and the refusals.
+
+Dependencies: `postgres` moves from 3.4.9 to 4.1.1, `re2js` from 2.8.7 to
+2.10.0 and `@eslint-community/regexpp` from 4.12.2 to 4.12.3; the mask package
+follows the last two.
+
 ## 0.3.9 - a boundary item over the bound either way is observed-without-receipt
 
 When a boundary item's `exceededIfAdmitted` is `true`, the item is over the

@@ -1,8 +1,16 @@
 import { parse, toSql } from 'pgsql-ast-parser'
 import type { SelectFromStatement, SelectStatement, Statement } from 'pgsql-ast-parser'
+import { postgresPreParseRefusal } from './postgres-prescan.js'
 import type { DialectAdapter, DialectQuestions } from './types.js'
 
+/**
+ * The one door from the gate to pgsql-ast-parser. The refusals in
+ * postgres-prescan.ts run first; a refused text throws like a text the parser
+ * cannot read, so every caller already fails closed on it.
+ */
 export function parsePostgresSql(sql: string): Statement[] {
+  const refusal = postgresPreParseRefusal(sql)
+  if (refusal) throw new Error(refusal)
   return parse(sql)
 }
 

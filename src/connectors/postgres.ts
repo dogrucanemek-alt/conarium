@@ -1,5 +1,6 @@
 import postgres from 'postgres';
 import { parse } from 'pgsql-ast-parser';
+import { postgresLexRefusal } from '../sql-gate/postgres-prescan.js';
 import { Connector, ConnectorCapabilities, ConnectorConfig, QueryResult, SchemaTable } from '../types.js';
 
 type SafePostgresParam = string | number | boolean | Date | Uint8Array | null;
@@ -13,6 +14,14 @@ function assertReadOnlySql(query: string): void {
   }
   if (WRITE_TOKENS.test(norm)) {
     throw new Error('PostgresConnector blocked a write operation token.');
+  }
+  // The text here is normally the gate's own output, which can be longer than
+  // what the gate accepted, so the length bound is not repeated. The literal
+  // check is: a direct caller must not reach the parser's lexer with a literal
+  // that cannot close (see sql-gate/postgres-prescan.ts).
+  const refusal = postgresLexRefusal(query);
+  if (refusal) {
+    throw new Error(`PostgresConnector cannot parse the query: ${refusal}`);
   }
   const ast = parse(query);
   if (ast.length !== 1 || !['select', 'with', 'with recursive'].includes(ast[0].type)) {

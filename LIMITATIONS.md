@@ -40,6 +40,9 @@ This is a second parser layer, not a shipped database client. The shipped `query
 Oracle does not resolve synonyms: an allow-listed name is the name the parser sees, not the base table. Database links (`table@dblink`) are denied. `ROWNUM` is denied (it is not a row cap).
 There is no MSSQL or Oracle connector. An operator can attach their own executor (`connectors[].type: custom-sql`) that receives only gated SQL. That path requires an explicit `policy.dialect` — the omitted-dialect postgres default does not apply. The gate speaks three dialects; the connection is the operator's.
 Parsers: Postgres `pgsql-ast-parser` · MSSQL `node-sql-parser` (transactsql) · Oracle `@guanmingchiu/sqlparser-ts`.
+The Postgres gate parses a statement of at most 8,192 characters and denies a longer one unread. Its parser's time and memory grow faster than the text: at that length the costliest shapes measured took about 1 s each, and one of them left about 0.5 GB of heap in use.
+The Postgres gate denies, before the parser reads it, a statement in which a string, an escape string (`E'…'`), a `$$` block or a quoted identifier does not close. That parser reads inside block comments, so a lone apostrophe in a `/* … */` comment is an unclosed string and the statement is denied; a `--` comment is not read.
+The MSSQL and Oracle gates have no length bound.
 
 ## Bare 9-digit US SSN is not a content detector
 <!-- s: bare-ssn -->
