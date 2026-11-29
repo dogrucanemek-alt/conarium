@@ -15,24 +15,33 @@ The gate now reads the text once before the parser does and denies a statement
 in which a string, an escape string, a `$$` block or a quoted identifier does
 not close. It is a policy deny, as before. Its reason names the literal and its
 offset, where it used to carry the parser's line and column. The 181 bytes are
-denied in under 1 ms. The Postgres connector makes the same check on text it is
+denied in about 1 ms. The Postgres connector makes the same check on text it is
 handed directly.
 
-The gate also denies a statement longer than 8,192 characters. The parser's
-time grows faster than the text on well-formed input too: `SELECT * FROM
-t,t,t,…` took 0.3 s at 4,000 characters, 1.3 s at 8,000, 3.4 s at 16,000 and
-17 s with 1 GB of heap at 32,000. A deployment that sends longer statements
-through the Postgres gate will see them denied. The MSSQL and Oracle gates are
-not changed.
+The parser's time also grows faster than the text on well-formed input:
+`SELECT * FROM t,t,t,…` took 0.3 s at 4,000 characters, 1.3 s at 8,000,
+3.4 s at 16,000 and 17 s with 1 GB of heap at 32,000. So the parse now runs on
+a thread of its own with a budget of 1 s and 256 MB of heap, and a statement
+it does not finish within that budget is denied. The gate waits for the
+parse, so one statement can still hold it for up to 1 s. The Postgres
+connector parses under the same budget.
 
-One text that was allowed is now denied: a block comment holding an escape
-string whose last quote is a doubled one, such as `/* E'a''b\' */`. The lexer
-reads that only by the retry this release keeps away from it.
-`LIMITATIONS.md` states the bound and the refusals.
+The gate also denies a statement longer than 8,192 characters, before any
+other check reads the text. A deployment that sends longer statements through
+the Postgres gate will see them denied. The MSSQL and Oracle gates are not
+changed.
+
+The pre-scan reads literals the way the parser's lexer does, including the
+retry that ends an escape string at its last doubled quote, so it denies only
+a statement the parser could not read either. Within the length bound, a
+statement the parser read before this release is decided as before, unless
+its parse does not finish within the budget.
+`LIMITATIONS.md` states the bound, the budget and the refusals.
 
 Dependencies: `postgres` moves from 3.4.9 to 4.1.1, `re2js` from 2.8.7 to
-2.10.0 and `@eslint-community/regexpp` from 4.12.2 to 4.12.3; the mask package
-follows the last two.
+2.10.0, `@eslint-community/regexpp` from 4.12.2 to 4.12.3 and
+`@guanmingchiu/sqlparser-ts`, the Oracle gate's parser, from 0.63.0 to 0.64.0;
+the mask package follows `re2js` and `regexpp`.
 
 ## 0.3.9 - a boundary item over the bound either way is observed-without-receipt
 

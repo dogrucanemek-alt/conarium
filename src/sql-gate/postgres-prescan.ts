@@ -26,12 +26,18 @@
  *   - `#-` is one operator, so the `-` after it does not start a line comment;
  *   - `E'` opens an escape string only at a token start. After a letter the `E`
  *     belongs to the word before it (`'JOE'`, `nameE'x'`);
+ *   - an escape string ends where the lexer ends it after its retry: when the
+ *     first reading does not close, the last `''` does, if it has an item
+ *     before it (see `endOfEscapeString`);
  *   - a dollar block is `$$ … $$` only. The lexer has no `$tag$` form.
  *
  * The second refusal is a length. The parser's work also grows faster than the
  * text on well-formed input: `SELECT * FROM t,t,t,…` took 0.3 s at 4,000
  * characters, 1.3 s at 8,000, 3.4 s at 16,000 and 17 s with 1 GB of heap at
- * 32,000. Nothing in the text marks that, so the bound is the length itself.
+ * 32,000. The length keeps that cost small and is checked first, before the
+ * gate does anything else with the text. It is not the cost bound: the parse
+ * runs under a time and heap budget (postgres-budget.ts), and a text this scan
+ * lets through can still take the parser up to that budget.
  */
 
 /** Longest text handed to the Postgres parser. */
@@ -89,27 +95,55 @@ function endOfQuotedWord(sql: string, open: number): number {
 }
 
 /**
- * The escape string pattern from the `E` at `open`, taking the first fit at
- * every character as the regular expression does while it succeeds. Returns the
- * index after the closing quote, or -1 when that first reading does not close.
+ * The escape string pattern from the `E` at `open`. Returns the index after the
+ * quote that closes it, or -1 when no reading of the pattern closes it.
+ *
+ * The regular expression first takes `''` as a doubled quote and stops at the
+ * first lone quote. When that reading runs to the end of the text, it retries
+ * its choices, last first. Every other choice has two alternatives of the same
+ * length (a space is `[^'\\]` and `\s`), so the one retry that moves the end is
+ * a `''` read as the closing quote: its second quote then starts the next
+ * token. The pattern needs one item before its closing quote, so that is the
+ * last `''` with an item before it, and without one nothing closes. The retry
+ * costs the parser about two tries for each whitespace character after that
+ * `''`; the parse budget (postgres-budget.ts) bounds it, and this scan only
+ * reports where the lexer ends the literal. `end` is -1 when no reading closes
+ * it; `retry` is true when only the retry does.
  */
-function endOfEscapeString(sql: string, open: number): number {
+function endOfEscapeString(sql: string, open: number): { end: number; retry: boolean } {
   let i = open + 2
   let items = 0
+  let lastPair = -1
   for (; i < sql.length; items += 1) {
     const c = sql.charCodeAt(i)
     if (c === BACKSLASH) {
-      if (i + 1 >= sql.length) return -1
+      if (i + 1 >= sql.length) break
       i += 2
     } else if (c !== QUOTE) {
       i += 1
     } else if (sql.charCodeAt(i + 1) === QUOTE) {
+      if (items > 0) lastPair = i
       i += 2
     } else {
-      return items > 0 ? i + 1 : -1
+      return { end: items > 0 ? i + 1 : -1, retry: false }
     }
   }
-  return -1
+  return { end: lastPair < 0 ? -1 : lastPair + 1, retry: lastPair >= 0 }
+}
+
+/** What one pass of the scan found. */
+export interface PostgresLexScan {
+  /** Why the parser's lexer must not be given this text, or `undefined`. */
+  readonly refusal: string | undefined
+  /** Escape strings that close only by the lexer's retry (see `endOfEscapeString`). */
+  readonly retries: number
+}
+
+/** One pass, no backtracking: the cost is linear in the length of the text. */
+export function postgresLexScan(sql: string): PostgresLexScan {
+  const counter = { retries: 0 }
+  const refusal = lexRefusal(sql, counter)
+  return { refusal, retries: counter.retries }
 }
 
 /**
@@ -117,6 +151,10 @@ function endOfEscapeString(sql: string, open: number): number {
  * One pass, no backtracking: the cost is linear in the length of the text.
  */
 export function postgresLexRefusal(sql: string): string | undefined {
+  return lexRefusal(sql, { retries: 0 })
+}
+
+function lexRefusal(sql: string, counter: { retries: number }): string | undefined {
   const n = sql.length
   let i = 0
   while (i < n) {
@@ -137,9 +175,10 @@ export function postgresLexRefusal(sql: string): string | undefined {
       if (i > 0 && isWordChar(sql.charCodeAt(i - 1))) {
         return `escape string directly after a number at offset ${i}`
       }
-      const end = endOfEscapeString(sql, i)
-      if (end < 0) return `unterminated or empty escape string (E'...') at offset ${i}`
-      i = end
+      const esc = endOfEscapeString(sql, i)
+      if (esc.end < 0) return `unterminated or empty escape string (E'...') at offset ${i}`
+      if (esc.retry) counter.retries += 1
+      i = esc.end
     } else if (c === DOLLAR && next === DOLLAR) {
       const close = sql.indexOf('$$', i + 2)
       if (close < 0) return `unterminated dollar-quoted string at offset ${i}`
@@ -161,10 +200,18 @@ export function postgresLexRefusal(sql: string): string | undefined {
   return undefined
 }
 
-/** Why this text is not handed to the Postgres parser, or `undefined`. */
-export function postgresPreParseRefusal(sql: string): string | undefined {
+/**
+ * The length bound alone, counted in UTF-16 code units (`String.length`). The
+ * gate calls it before any other work on the text.
+ */
+export function postgresLengthRefusal(sql: string): string | undefined {
   if (sql.length > MAX_POSTGRES_SQL_CHARS) {
     return `the statement is ${sql.length} characters; the Postgres gate parses at most ${MAX_POSTGRES_SQL_CHARS}`
   }
-  return postgresLexRefusal(sql)
+  return undefined
+}
+
+/** Why this text is not handed to the Postgres parser, or `undefined`. */
+export function postgresPreParseRefusal(sql: string): string | undefined {
+  return postgresLengthRefusal(sql) ?? postgresLexRefusal(sql)
 }

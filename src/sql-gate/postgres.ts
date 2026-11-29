@@ -1,17 +1,19 @@
-import { parse, toSql } from 'pgsql-ast-parser'
+import { toSql } from 'pgsql-ast-parser'
 import type { SelectFromStatement, SelectStatement, Statement } from 'pgsql-ast-parser'
+import { parsePostgresWithinBudget } from './postgres-budget.js'
 import { postgresPreParseRefusal } from './postgres-prescan.js'
 import type { DialectAdapter, DialectQuestions } from './types.js'
 
 /**
  * The one door from the gate to pgsql-ast-parser. The refusals in
- * postgres-prescan.ts run first; a refused text throws like a text the parser
- * cannot read, so every caller already fails closed on it.
+ * postgres-prescan.ts run first, then the parse runs under its time and heap
+ * budget (postgres-budget.ts). A refused text and a parse past the budget throw
+ * like a text the parser cannot read, so every caller already fails closed.
  */
 export function parsePostgresSql(sql: string): Statement[] {
   const refusal = postgresPreParseRefusal(sql)
   if (refusal) throw new Error(refusal)
-  return parse(sql)
+  return parsePostgresWithinBudget(sql)
 }
 
 export function emitPostgresSql(statement: Statement): string {

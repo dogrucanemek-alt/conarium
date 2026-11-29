@@ -1,5 +1,5 @@
 import postgres from 'postgres';
-import { parse } from 'pgsql-ast-parser';
+import { parsePostgresWithinBudget } from '../sql-gate/postgres-budget.js';
 import { postgresLexRefusal } from '../sql-gate/postgres-prescan.js';
 import { Connector, ConnectorCapabilities, ConnectorConfig, QueryResult, SchemaTable } from '../types.js';
 
@@ -18,12 +18,18 @@ function assertReadOnlySql(query: string): void {
   // The text here is normally the gate's own output, which can be longer than
   // what the gate accepted, so the length bound is not repeated. The literal
   // check is: a direct caller must not reach the parser's lexer with a literal
-  // that cannot close (see sql-gate/postgres-prescan.ts).
+  // that cannot close (see sql-gate/postgres-prescan.ts). The parse runs under
+  // the gate's time and heap budget (sql-gate/postgres-budget.ts).
   const refusal = postgresLexRefusal(query);
   if (refusal) {
     throw new Error(`PostgresConnector cannot parse the query: ${refusal}`);
   }
-  const ast = parse(query);
+  let ast;
+  try {
+    ast = parsePostgresWithinBudget(query);
+  } catch (err) {
+    throw new Error(`PostgresConnector cannot parse the query: ${(err as Error).message}`);
+  }
   if (ast.length !== 1 || !['select', 'with', 'with recursive'].includes(ast[0].type)) {
     throw new Error('PostgresConnector only permits a single read-only statement.');
   }

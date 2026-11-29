@@ -24,9 +24,11 @@ import { guardOracleQuery } from './oracle.js'
 import {
   MAX_POSTGRES_SQL_CHARS,
   postgresLexRefusal,
+  postgresLexScan,
   postgresPreParseRefusal,
 } from './postgres-prescan.js'
 import { parsePostgresSql, postgresAdapter } from './postgres.js'
+import { POSTGRES_PARSE_BUDGET } from './postgres-budget.js'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
 const FUZZ_INPUT = readFileSync(
@@ -118,7 +120,9 @@ describe('a literal the lexer cannot close is denied before the parser, whatever
     ["E' then tabs and newlines", `SELECT E'${'\t\n'.repeat(30)}`, /escape string/],
     ["E' then backslash-space pairs", `SELECT E'${(B + ' ').repeat(40)}`, /escape string/],
     ["E' closed only by a backslash-quote", `SELECT E'${SPACES}${B}'`, /escape string/],
-    ["E' whose last quote is a doubled one", `SELECT id FROM public.customers WHERE name = E'a''${SPACES}`, /escape string/],
+    // The lexer's retry ends the escape string at the doubled quote; the quote
+    // after it opens a plain string that does not close.
+    ["E' whose last quote is a doubled one", `SELECT id FROM public.customers WHERE name = E'a''${SPACES}`, /unterminated string literal at offset 49/],
     ['$$ then spaces', `SELECT $$${SPACES}`, /dollar-quoted/],
     ["E' inside a block comment", `SELECT id /* E'${SPACES}*/ FROM public.customers`, /escape string/],
     ['$$ inside a block comment', `SELECT id /* $$${SPACES}*/ FROM public.customers`, /dollar-quoted/],
@@ -299,20 +303,36 @@ describe('texts main denied through the parser are still denied, now by name', (
   }
 })
 
-describe('the one text main allowed that is now denied', () => {
-  // Inside a block comment, an escape string whose last quote before the end is
-  // a doubled one. The lexer reaches a reading of it only by retrying, which is
-  // the cost this change removes, so the pre-scan does not wait for it.
-  const sql = `SELECT id /* E'a''b${B}' */ FROM public.customers`
-  it('the parser alone still reads it', () => {
-    expect(within(2000, () => parse(sql))).toHaveLength(1)
-  })
-  it('the gate denies it', () => {
-    expect(pg(sql)).toMatchObject({
-      outcome: 'deny',
-      reason: "Failed to parse SQL: unterminated or empty escape string (E'...') at offset 13",
+describe('an escape string the lexer closes only by its retry', () => {
+  // Its first reading takes `''` as a doubled quote and runs to the end. The
+  // lexer then retries and ends the literal at the last `''`, whose second
+  // quote opens the next token. The pre-scan follows that reading, so these
+  // are decided as main decided them; the retry's cost is the parse budget's.
+  const allowed: ReadonlyArray<readonly [string, string]> = [
+    [`SELECT id /* E'a''b${B}' */ FROM public.customers`, 'SELECT id  FROM public.customers   LIMIT (50)'],
+    ["SELECT id /* ' */ /* ' */ FROM public.customers", 'SELECT id  FROM public.customers   LIMIT (50)'],
+  ]
+  for (const [sql, expected] of allowed) {
+    it(`allowed as before: ${JSON.stringify(sql)}`, () => {
+      expect(within(2000, () => parse(sql))).toHaveLength(1)
+      expect(postgresPreParseRefusal(sql)).toBeUndefined()
+      expect(pg(sql)).toMatchObject({ outcome: 'allow', sql: expected })
     })
+  }
+  it('an escape string with no doubled quote after its first item still closes nowhere', () => {
+    expect(postgresLexRefusal(`SELECT E'''${" ".repeat(10)}`)).toMatch(/escape string/)
+    expect(postgresLexRefusal(`SELECT E'a${B}`)).toMatch(/escape string/)
   })
+  it('a retry the parser cannot finish in time is denied by the budget, not by a hang', () => {
+    // The retry tries about two readings per whitespace character after the
+    // doubled quote; sixty of them is past any wait.
+    const sql = `SELECT id /* E'a''b${B}' */${' '.repeat(60)}FROM public.customers`
+    expect(postgresPreParseRefusal(sql)).toBeUndefined()
+    const res = gate((s) => PG.guardQuery(s), sql, 10_000)
+    expect(res).toMatchObject({ outcome: 'deny' })
+    expect((res as { reason: string }).reason).toMatch(/^Failed to parse SQL: the Postgres parser did not finish within 1000 ms/)
+    expect(res.ms).toBeLessThan(POSTGRES_PARSE_BUDGET.ms + 1500)
+  }, 15_000)
 })
 
 describe('the length bound', () => {
@@ -333,16 +353,31 @@ describe('the length bound', () => {
     })
     expect(res.ms).toBeLessThan(100)
   })
-  it('the costliest shape found, at the bound, is answered within the deadline', () => {
-    // FROM t,t,t… grew fastest per character when the bound was chosen. Not a
-    // speed claim: the deadline only shows that the parse ends.
+  it('the costliest shape found, at the bound, is answered within the parse budget', () => {
+    // FROM t,t,t… grew fastest per character when the bound was chosen. It
+    // parses in about half a second here; a slower machine may reach the
+    // budget instead. Either way the answer is a deny within the budget.
     const sql = `SELECT * FROM t${',t'.repeat(4088)}`
     expect(sql).toHaveLength(MAX_POSTGRES_SQL_CHARS - 1)
-    // The deny is the policy's, after the parse: the text was read to its end.
     const res = gate((s) => PG.guardQuery(s), sql, 30_000)
     expect(res.outcome).toBe('deny')
-    expect((res as { reason: string }).reason).toMatch(/^Unqualified table 't' is not permitted/)
+    expect((res as { reason: string }).reason).toMatch(
+      /^(Unqualified table 't' is not permitted|Failed to parse SQL: the Postgres parser did not finish within 1000 ms)/,
+    )
+    expect(res.ms).toBeLessThan(POSTGRES_PARSE_BUDGET.ms + 1500)
   }, 40_000)
+  it('the length is checked before any other rule reads the text', () => {
+    // A write statement is denied by name when it fits the bound; past the
+    // bound the length answers first, so nothing else read the text.
+    const write = `DELETE FROM public.customers WHERE note = '${'x'.repeat(MAX_POSTGRES_SQL_CHARS)}'`
+    expect(pg('DELETE FROM public.customers')).toMatchObject({ outcome: 'deny', reason: 'Only read-only SELECT/WITH queries are permitted.' })
+    const res = pg(write)
+    expect(res).toMatchObject({
+      outcome: 'deny',
+      reason: `Failed to parse SQL: the statement is ${write.length} characters; the Postgres gate parses at most ${MAX_POSTGRES_SQL_CHARS}`,
+    })
+    expect(res.ms).toBeLessThan(100)
+  })
   it('a longer one never reaches the parser', () => {
     const res = pg(`SELECT * FROM t${',t'.repeat(16_000)}`)
     expect(res.outcome).toBe('deny')
@@ -352,12 +387,15 @@ describe('the length bound', () => {
 
 describe('the pre-scan agrees with the parser on random text', () => {
   // The pre-scan restates how the parser's lexer finds its tokens. If a parser
-  // upgrade changes that, these two properties are what goes red:
+  // upgrade changes that, these properties are what goes red:
   //   refused      -> the parser refuses the same text
   //   not refused  -> with every whitespace character written 32 times, still
   //                   not refused, and the parser answers inside the deadline.
   //                   One whitespace character after a missed opener would then
   //                   cost 2^32 retries.
+  //   closed only by the lexer's retry -> still not refused once widened, and
+  //                   the parser answers the unwidened text inside the
+  //                   deadline. Widened, its cost is the parse budget's.
   const ATOMS = [
     "E'", "e'", "'", "'", "''", '"', '""', '$$', '$', '$1', B, `${B}'`, `${B} `, B + B, ' ', ' ', '\n', '\r', '\t',
     ' ', '--', '-', '#-', '#', '/*', '*/', '*', 'a', 'E', 'e', '1', ',', '.', 'x', 'é', '_', 'SELECT ',
@@ -383,14 +421,23 @@ describe('the pre-scan agrees with the parser on random text', () => {
 
   it('4,000 texts built from quotes, openers, comment marks and whitespace', () => {
     let refused = 0
+    let retried = 0
     let read = 0
     for (let k = 0; k < 4000; k++) {
       let sql = rnd() < 0.6 ? 'SELECT ' : ''
       const atoms = 1 + Math.floor(rnd() * 14)
       for (let i = 0; i < atoms; i++) sql += ATOMS[Math.floor(rnd() * ATOMS.length)]
-      if (postgresLexRefusal(sql)) {
+      const scan = postgresLexScan(sql)
+      if (scan.refusal) {
         refused += 1
         expect(parses(sql, 5000), `refused, but the parser reads ${JSON.stringify(sql)}`).toBe(false)
+      } else if (scan.retries > 0) {
+        // An escape string that closes only by the lexer's retry: the parser
+        // pays about two tries per whitespace character after its last `''`,
+        // so this text is not widened. Unwidened it has at most a few dozen.
+        retried += 1
+        expect(postgresLexRefusal(sql.replace(/\s/g, (ws) => ws.repeat(32)))).toBeUndefined()
+        if (parses(sql, 5000)) read += 1
       } else {
         const wide = sql.replace(/\s/g, (ws) => ws.repeat(32))
         expect(postgresLexRefusal(wide), `refused once widened: ${JSON.stringify(sql)}`).toBeUndefined()
@@ -401,5 +448,33 @@ describe('the pre-scan agrees with the parser on random text', () => {
     expect(refused).toBeGreaterThan(1000)
     expect(4000 - refused).toBeGreaterThan(1000)
     expect(read).toBeGreaterThan(100)
+  }, 120_000)
+
+  it("1,000 texts with an escape string whose last quote before the end is a doubled one", () => {
+    // Random atoms rarely build one: any lone quote after the opener closes it
+    // the first way. Here nothing after the opener is a lone quote except
+    // through a backslash, so only the retry can close the escape string.
+    const NO_LONE_QUOTE = ATOMS.filter((a) => a !== "'" && a !== "E'" && a !== "e'")
+    const pick = (k: number) => {
+      let s = ''
+      for (let i = 0; i < k; i++) s += NO_LONE_QUOTE[Math.floor(rnd() * NO_LONE_QUOTE.length)]
+      return s
+    }
+    let retried = 0
+    let refused = 0
+    for (let k = 0; k < 1000; k++) {
+      const sql = `SELECT E'${pick(1 + Math.floor(rnd() * 5))}''${pick(Math.floor(rnd() * 8))}`
+      const scan = postgresLexScan(sql)
+      if (scan.refusal) {
+        refused += 1
+        expect(parses(sql, 5000), `refused, but the parser reads ${JSON.stringify(sql)}`).toBe(false)
+      } else {
+        if (scan.retries > 0) retried += 1
+        expect(postgresLexRefusal(sql.replace(/\s/g, (ws) => ws.repeat(32)))).toBeUndefined()
+        parses(sql, 5000)
+      }
+    }
+    expect(retried).toBeGreaterThan(30)
+    expect(refused).toBeGreaterThan(100)
   }, 120_000)
 })
