@@ -1,6 +1,5 @@
 import postgres from 'postgres';
 import { parsePostgresWithinBudget } from '../sql-gate/postgres-budget.js';
-import { isGatedPostgresSql } from '../sql-gate/postgres-gated.js';
 import { postgresLexRefusal } from '../sql-gate/postgres-prescan.js';
 import { Connector, ConnectorCapabilities, ConnectorConfig, QueryResult, SchemaTable } from '../types.js';
 
@@ -19,16 +18,12 @@ function assertReadOnlySql(query: string): void {
   // The text here is normally the gate's own output, which can be longer than
   // what the gate accepted, so the length bound is not repeated. The literal
   // check is: a direct caller must not reach the parser's lexer with a literal
-  // that cannot close (see sql-gate/postgres-prescan.ts).
+  // that cannot close (see sql-gate/postgres-prescan.ts). The parse runs under
+  // the gate's time and heap budget (sql-gate/postgres-budget.ts).
   const refusal = postgresLexRefusal(query);
   if (refusal) {
     throw new Error(`PostgresConnector cannot parse the query: ${refusal}`);
   }
-  // The gate parsed and checked the statement this text was built from; a
-  // second parse would only add a second wait (sql-gate/postgres-gated.ts).
-  // Any other text is parsed under the gate's time and heap budget
-  // (sql-gate/postgres-budget.ts).
-  if (isGatedPostgresSql(query)) return;
   let ast;
   try {
     ast = parsePostgresWithinBudget(query);

@@ -24,8 +24,7 @@ The parser's time also grows faster than the text on well-formed input:
 a thread of its own with a budget of 1 s and 256 MB of heap, and a statement
 it does not finish within that budget is denied. The gate waits for the
 parse, so one statement can still hold it for up to 1 s. The Postgres
-connector no longer parses the gate's own output a second time; a text handed
-to it directly is parsed under the same budget.
+connector parses under the same budget.
 
 The gate also denies a statement longer than 8,192 characters, before any
 other check reads the text. A deployment that sends longer statements through

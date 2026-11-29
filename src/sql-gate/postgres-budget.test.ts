@@ -11,8 +11,6 @@ import vm from 'node:vm'
 import { parse } from 'pgsql-ast-parser'
 import { describe, expect, it } from 'vitest'
 import { PostgresConnector } from '../connectors/postgres.js'
-import { Governance, PolicyError } from '../governance.js'
-import { isGatedPostgresSql } from './postgres-gated.js'
 import {
   parsePostgresWithinBudget,
   POSTGRES_PARSE_BUDGET,
@@ -95,39 +93,9 @@ describe('the parse door under its budget', () => {
 })
 
 describe('the connector parses under the same budget', () => {
-  const connector = new PostgresConnector({ type: 'postgres', name: 'pg', description: 'fixture', config: { mock: 'true' } })
-  const PG = new Governance({ allowTables: ['public.customers'], maskColumns: ['*.email'], maxRows: 50 })
-
   it('a text the parser cannot read is refused by name', async () => {
+    const connector = new PostgresConnector({ type: 'postgres', name: 'pg', description: 'fixture', config: { mock: 'true' } })
     await expect(connector.query('SELECT id FROM public.customers WHERE')).rejects.toThrow(/^PostgresConnector cannot parse the query: Unexpected end of input/)
     await expect(connector.query('SELECT id FROM public.customers')).resolves.toMatchObject({ rowCount: 1 })
-  })
-
-  it("does not parse the gate's own output a second time", async () => {
-    // Near the length bound, so the gate's parse takes tens of milliseconds.
-    let list = '0'
-    for (let k = 1; list.length < 7900; k++) list += `,${k}`
-    const guarded = PG.guardQuery(`SELECT id FROM public.customers WHERE id IN (${list})`)
-    expect(guarded.sql.length).toBeGreaterThan(7900)
-    expect(isGatedPostgresSql(guarded.sql)).toBe(true)
-    const t0 = performance.now()
-    await expect(connector.query(guarded.sql)).resolves.toMatchObject({ rowCount: 1 })
-    expect(performance.now() - t0).toBeLessThan(30)
-    // One character more is a text the gate never returned: it is parsed.
-    expect(isGatedPostgresSql(`${guarded.sql} `)).toBe(false)
-    await expect(connector.query(`${guarded.sql} `)).resolves.toMatchObject({ rowCount: 1 })
-  })
-
-  it('keeps the newest 256 texts the gate returned', () => {
-    const first = PG.guardQuery('SELECT id FROM public.customers WHERE id = 0').sql
-    expect(isGatedPostgresSql(first)).toBe(true)
-    for (let k = 1; k <= 256; k++) PG.guardQuery(`SELECT id FROM public.customers WHERE id = ${k}`)
-    expect(isGatedPostgresSql(first)).toBe(false)
-    expect(isGatedPostgresSql(PG.guardQuery('SELECT id FROM public.customers WHERE id = 256').sql)).toBe(true)
-  })
-
-  it('a text the gate denied is not recorded', () => {
-    expect(() => PG.guardQuery('SELECT id FROM public.secrets')).toThrow(PolicyError)
-    expect(isGatedPostgresSql('SELECT id FROM public.secrets')).toBe(false)
   })
 })
