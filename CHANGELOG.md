@@ -20,10 +20,12 @@ handed directly.
 
 The parser's time also grows faster than the text on well-formed input:
 `SELECT * FROM t,t,t,…` took 0.3 s at 4,000 characters, 1.3 s at 8,000,
-3.4 s at 16,000 and 17 s with 1 GB of heap at 32,000. So the parse now runs on
-a thread of its own with a budget of 1 s and 256 MB of heap, and a statement
-it does not finish within that budget is denied. The gate waits for the
-parse, so one statement can still hold it for up to 1 s. The Postgres
+3.4 s at 16,000 and 17 s with 1 GB of heap at 32,000. So the parse now runs in
+a process of its own with a budget of 1 s and 256 MB of heap, and a statement
+it does not finish within that budget is denied. A parse that exhausts the
+heap ends only that process. The gate waits for the parse, so one statement
+can still hold it for up to 1 s, and a query that arrives while the parser
+process restarts also waits for that process to start. The Postgres
 connector parses under the same budget.
 
 The gate also denies a statement longer than 8,192 characters, before any

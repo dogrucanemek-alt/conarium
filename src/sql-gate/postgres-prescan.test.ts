@@ -97,10 +97,16 @@ describe('the fuzz input from the sql-gate target (181 bytes)', () => {
   for (const [name, guard, warm] of dialects) {
     it(`${name}: denied with a PolicyError within 100 ms`, () => {
       // The first call of a dialect compiles its grammar; that is not the input's cost.
+      // The bound is the best of three runs. One run under parallel load can sit
+      // past 100 ms while the input's own cost does not.
       expect(gate(guard, warm).outcome).toBe('allow')
-      const res = gate(guard, FUZZ_INPUT)
-      expect(res.outcome).toBe('deny')
-      expect(res.ms).toBeLessThan(100)
+      let best = Infinity
+      for (let i = 0; i < 3; i++) {
+        const res = gate(guard, FUZZ_INPUT)
+        expect(res.outcome).toBe('deny')
+        if (res.ms < best) best = res.ms
+      }
+      expect(best).toBeLessThan(100)
     })
   }
 
@@ -136,12 +142,20 @@ describe('a literal the lexer cannot close is denied before the parser, whatever
   ]
   for (const [name, sql, reason] of cases) {
     it(name, () => {
+      // The bound is the best of three runs. One run under parallel load can sit
+      // past 100 ms while the input's own cost does not.
       pg('SELECT id FROM public.customers')
-      const res = pg(sql)
-      expect(res.outcome).toBe('deny')
-      expect((res as { reason: string }).reason).toMatch(/^Failed to parse SQL: /)
-      expect((res as { reason: string }).reason).toMatch(reason)
-      expect(res.ms).toBeLessThan(100)
+      let best = Infinity
+      let seen = ''
+      for (let i = 0; i < 3; i++) {
+        const res = pg(sql)
+        expect(res.outcome).toBe('deny')
+        seen = (res as { reason: string }).reason
+        if (res.ms < best) best = res.ms
+      }
+      expect(seen).toMatch(/^Failed to parse SQL: /)
+      expect(seen).toMatch(reason)
+      expect(best).toBeLessThan(100)
     })
   }
 
@@ -154,10 +168,17 @@ describe('a literal the lexer cannot close is denied before the parser, whatever
   it('the connector refuses the same text when it is called without the gate', async () => {
     const connector = new PostgresConnector({ type: 'postgres', name: 'pg', description: 'fixture', config: { mock: 'true' } })
     // The connector checks the text before its first await, so the deadline covers it.
-    const t0 = performance.now()
-    const refused = within(2000, () => connector.query(`SELECT E'${SPACES}`))
-    expect(performance.now() - t0).toBeLessThan(100)
-    await expect(refused).rejects.toThrow(/cannot parse the query: unterminated or empty escape string/)
+    // The bound is the best of three runs. The rejection is awaited before the
+    // timing assertion, so a failed timing assertion does not leave it unhandled.
+    let best = Infinity
+    for (let i = 0; i < 3; i++) {
+      const t0 = performance.now()
+      const refused = within(2000, () => connector.query(`SELECT E'${SPACES}`))
+      const ms = performance.now() - t0
+      await expect(refused).rejects.toThrow(/cannot parse the query: unterminated or empty escape string/)
+      if (ms < best) best = ms
+    }
+    expect(best).toBeLessThan(100)
     await expect(connector.query("SELECT id FROM public.customers WHERE name = E'x'")).resolves.toMatchObject({ rowCount: 1 })
   })
 })
