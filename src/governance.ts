@@ -26,6 +26,7 @@ import {
   parsePostgresSql,
   postgresLimitTarget,
 } from './sql-gate/postgres.js'
+import { rememberGatedPostgresSql } from './sql-gate/postgres-gated.js'
 import { postgresLengthRefusal } from './sql-gate/postgres-prescan.js'
 import {
   findWriteToken,
@@ -469,6 +470,7 @@ export class Governance {
       maskedFields: output.maskedOutputs,
     })
 
+    rememberGatedPostgresSql(rewrittenSql)
     return { sql: rewrittenSql, aliases: output.aliases, metadata }
   }
 
