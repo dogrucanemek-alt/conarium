@@ -7,6 +7,7 @@
 import { Governance, PolicyError } from '../dist/governance.js'
 import { guardMssqlQuery } from '../dist/sql-gate/mssql.js'
 import { guardOracleQuery } from '../dist/sql-gate/oracle.js'
+import { stopPostgresParserThread } from '../dist/sql-gate/postgres-budget.js'
 
 const PG = new Governance({
   allowTables: ['public.customers'],
@@ -49,3 +50,16 @@ export function fuzz(data) {
   run('mssql', () => guardMssqlQuery(sql, MSSQL))
   run('oracle', () => guardOracleQuery(sql, ORACLE))
 }
+
+// Teardown aborts while the Postgres relay thread is still alive. Stop that
+// thread once the loop is empty, and hold the process open until it has exited.
+let postgresRelayStopStarted = false
+process.on('beforeExit', () => {
+  if (postgresRelayStopStarted) return
+  postgresRelayStopStarted = true
+  const keepAlive = setInterval(() => {}, 1000)
+  stopPostgresParserThread().then(
+    () => clearInterval(keepAlive),
+    () => clearInterval(keepAlive),
+  )
+})

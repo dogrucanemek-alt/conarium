@@ -202,6 +202,16 @@ describe('the parse door under its budget', () => {
     expect(parsePostgresWithinBudget('SELECT 1')).toHaveLength(1)
   })
 
+  it('ends the relay thread after a parse, and the next parse is answered', async () => {
+    // The parse after the stop is answered by a new relay and a new parser
+    // process. The two stops at the end both resolve; the second finds no relay.
+    expect(parsePostgresWithinBudget('SELECT 1')).toHaveLength(1)
+    await expect(stopPostgresParserThread()).resolves.toBeUndefined()
+    expect(parsePostgresWithinBudget('SELECT 1')).toHaveLength(1)
+    await expect(stopPostgresParserThread()).resolves.toBeUndefined()
+    await expect(stopPostgresParserThread()).resolves.toBeUndefined()
+  })
+
   it('depth parity with the parser', () => {
     // Fails on 902816e: the 1,300-term `+` statement parses in this thread, and
     // the worker's structured clone then throws "Maximum call stack size exceeded".

@@ -41,6 +41,12 @@ export const POSTGRES_PARSE_BUDGET: ParseBudget = Object.freeze({ ms: 1000, heap
 /** Longest wait for a new parser process to load the parser. It is in addition to `ms`. */
 const STARTUP_MS = 10_000
 
+/**
+ * How long `stopPostgresParserThread` waits for the relay to drop the parser
+ * process. After this the relay thread is terminated anyway.
+ */
+const RELAY_STOP_ACK_MS = 1000
+
 const PARSER_PATH = createRequire(import.meta.url).resolve('pgsql-ast-parser')
 
 /**
@@ -354,6 +360,10 @@ parentPort.on('message', function (msg) {
       }
       dropChild()
       heapMb = null
+      if (msg && msg.done) {
+        Atomics.store(msg.done, 0, 1)
+        Atomics.notify(msg.done, 0)
+      }
       return
     }
     if (msg.type !== 'parse') return
@@ -539,15 +549,69 @@ function ensureRelay(): Worker {
   return worker
 }
 
+/** Tells the relay to drop the parser process. The relay thread stays, and the next parse reuses it. */
 function stop(): void {
   const worker = relay?.worker
   if (!worker) return
   worker.postMessage({ type: 'stop' })
 }
 
-/** Ends the parser process. The next parse starts a new one. */
-export function stopPostgresParserThread(): void {
-  stop()
+interface RelayStopWait {
+  waitAsync(
+    typedArray: Int32Array,
+    index: number,
+    value: number,
+    timeout: number,
+  ):
+    | { readonly async: false; readonly value: 'not-equal' | 'timed-out' }
+    | { readonly async: true; readonly value: Promise<'ok' | 'timed-out'> }
+}
+
+/**
+ * Resolves once the relay has stored `done`, or after `ms`. Does not block
+ * this thread. Node 20 has `Atomics.waitAsync`; the ES2022 library this file
+ * is checked against does not name it.
+ */
+function waitForRelayStop(done: Int32Array, ms: number): Promise<void> {
+  try {
+    const waited = (Atomics as unknown as RelayStopWait).waitAsync(done, 0, 0, ms)
+    if (!waited.async) return Promise.resolve()
+    return waited.value.then(
+      () => undefined,
+      () => undefined,
+    )
+  } catch {
+    return Promise.resolve()
+  }
+}
+
+/**
+ * Ends the parser process and the relay thread. The stop is posted first and
+ * the relay drops the parser process, then the relay thread is terminated.
+ * The promise resolves once that thread has exited. If the relay does not
+ * confirm the drop within 1 s, the thread is terminated anyway. The next parse
+ * starts a new relay and a new parser process. With no relay running, the
+ * promise resolves at once.
+ */
+export async function stopPostgresParserThread(): Promise<void> {
+  const worker = relay?.worker
+  if (!worker) return
+  relay = undefined
+  trackedHeap = undefined
+  const done = new Int32Array(new SharedArrayBuffer(4))
+  let posted = false
+  try {
+    worker.postMessage({ type: 'stop', done })
+    posted = true
+  } catch {
+    posted = false
+  }
+  if (posted) await waitForRelayStop(done, RELAY_STOP_ACK_MS)
+  try {
+    await worker.terminate()
+  } catch {
+    // The thread has already exited.
+  }
 }
 
 /** pgsql-ast-parser's `parse`, answered within `budget` or thrown. */
