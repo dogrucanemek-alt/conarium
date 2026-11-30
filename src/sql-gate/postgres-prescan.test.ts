@@ -251,7 +251,7 @@ describe('queries the parser can close are decided as before', () => {
   // before the pre-scan existed. A deny is the parser's or the policy's own.
   const ALLOW = 'allow'
   const DENY = 'deny'
-  const cases: ReadonlyArray<readonly [string, 'allow' | 'deny', string]> = [
+  const cases: ReadonlyArray<readonly [string, 'allow' | 'deny', string | RegExp]> = [
     // escape strings
     [`SELECT id FROM public.customers WHERE name = E'a${B}nb'`, ALLOW, "SELECT id  FROM public.customers   WHERE (name = ('a\nb')) LIMIT (50)"],
     ["SELECT id FROM public.customers WHERE name = E'it''s'", ALLOW, "SELECT id  FROM public.customers   WHERE (name = ('it''s')) LIMIT (50)"],
@@ -263,7 +263,8 @@ describe('queries the parser can close are decided as before', () => {
     [`WITH c AS (SELECT id, email FROM public.customers WHERE name = E'q${B}tq') SELECT * FROM c`, ALLOW, "WITH c AS (SELECT id , email  FROM public.customers   WHERE (name = ('q\tq')) ) SELECT *  FROM c   LIMIT (50)"],
     ["SELECT id FROM public.secrets WHERE name = E'x'", DENY, "Access to table 'public.secrets' is not permitted by policy."],
     // The parser decodes an escape string with JSON.parse, which has no \' escape.
-    [`SELECT id FROM public.customers WHERE name = E'a${B}'b'`, DENY, 'Failed to parse SQL: Bad escaped character in JSON at position 2 (line 1 column 3)'],
+    // V8 adds the line and column to this JSON.parse message from Node 22 on.
+    [`SELECT id FROM public.customers WHERE name = E'a${B}'b'`, DENY, /^Failed to parse SQL: Bad escaped character in JSON at position 2( \(line 1 column 3\))?$/],
     ["SELECT id FROM public.customers WHERE name = E'a' 'b'", DENY, 'Failed to parse SQL: Syntax error at line 1 col 51:'],
     // dollar quotes: the lexer reads $$…$$, the grammar has no place for it in a SELECT
     ["SELECT id FROM public.customers WHERE name = $$a 'b' c$$", DENY, 'Failed to parse SQL: Syntax error at line 1 col 46:'],
@@ -297,6 +298,7 @@ describe('queries the parser can close are decided as before', () => {
       const res = pg(sql)
       expect(res.outcome).toBe(outcome)
       if (res.outcome === 'allow') expect(res.sql).toBe(expected)
+      else if (expected instanceof RegExp) expect(res.reason.split('\n')[0]).toMatch(expected)
       else expect(res.reason.split('\n')[0]).toBe(expected)
       expect(postgresPreParseRefusal(sql)).toBeUndefined()
     })
