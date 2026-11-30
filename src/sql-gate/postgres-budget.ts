@@ -42,8 +42,10 @@ export const POSTGRES_PARSE_BUDGET: ParseBudget = Object.freeze({ ms: 1000, heap
 const STARTUP_MS = 10_000
 
 /**
- * How long `stopPostgresParserThread` waits for the relay to drop the parser
- * process. After this the relay thread is terminated anyway.
+ * Bound, in milliseconds, for two waits. The relay waits this long for the
+ * parser child it killed to emit `exit`, then stores its acknowledgement
+ * anyway. `stopPostgresParserThread` waits this long for that acknowledgement,
+ * then terminates the relay thread anyway.
  */
 const RELAY_STOP_ACK_MS = 1000
 
@@ -242,6 +244,20 @@ function dropChild() {
   try { proc.kill('SIGKILL') } catch (err) {}
 }
 
+function confirmDropped(proc, done) {
+  var acked = false
+  var timer
+  function finish() {
+    if (acked) return
+    acked = true
+    clearTimeout(timer)
+    Atomics.store(done, 0, 1)
+    Atomics.notify(done, 0)
+  }
+  timer = setTimeout(finish, ${RELAY_STOP_ACK_MS})
+  proc.once('exit', finish)
+}
+
 function ensureChild(mb) {
   if (child && heapMb === mb) return
   if (child) dropChild()
@@ -358,9 +374,11 @@ parentPort.on('message', function (msg) {
         if (pending.startupTimer) clearTimeout(pending.startupTimer)
         pending = null
       }
+      var dropped = child
+      if (dropped && msg && msg.done) confirmDropped(dropped, msg.done)
       dropChild()
       heapMb = null
-      if (msg && msg.done) {
+      if (msg && msg.done && !dropped) {
         Atomics.store(msg.done, 0, 1)
         Atomics.notify(msg.done, 0)
       }
@@ -510,6 +528,8 @@ let relay: RelayState | undefined
 let trackedHeap: number | undefined
 /** Set while a caller waits. Still set at the next call when the last wait was cut off (a vm timeout, for example). */
 let waiting = false
+/** The stop in progress. Callers that arrive during it share this promise. Cleared when it settles. */
+let stopInProgress: Promise<void> | undefined
 
 function budgetError(budget: ParseBudget): Error {
   return new Error(
@@ -586,16 +606,25 @@ function waitForRelayStop(done: Int32Array, ms: number): Promise<void> {
 }
 
 /**
- * Ends the parser process and the relay thread. The stop is posted first and
- * the relay drops the parser process, then the relay thread is terminated.
- * The promise resolves once that thread has exited. If the relay does not
- * confirm the drop within 1 s, the thread is terminated anyway. The next parse
- * starts a new relay and a new parser process. With no relay running, the
- * promise resolves at once.
+ * Ends the parser child the relay is running and then the relay thread.
+ * The promise resolves once that relay thread has exited. The stop is posted
+ * first. The relay stores its acknowledgement only after the child it killed
+ * has emitted `exit`, or after 1 s if `exit` does not come; with no child
+ * running it stores the acknowledgement at once. The thread is terminated
+ * after that acknowledgement, or after 1 s if the acknowledgement does not
+ * arrive. When the promise resolves, the relay thread has exited, and the
+ * parser child it had has exited unless that 1 s bound elapsed without
+ * `exit`. While the stop is in progress the event loop stays alive, so
+ * awaiting the promise is enough for the thread to have exited before the
+ * process ends. A call made during the stop returns the same promise and
+ * resolves no earlier. A parse that starts a new relay during the stop is
+ * not held up by it and is not ended by it. With no relay and no stop in
+ * progress, the promise resolves at once.
  */
-export async function stopPostgresParserThread(): Promise<void> {
+export function stopPostgresParserThread(): Promise<void> {
+  if (stopInProgress) return stopInProgress
   const worker = relay?.worker
-  if (!worker) return
+  if (!worker) return Promise.resolve()
   relay = undefined
   trackedHeap = undefined
   const done = new Int32Array(new SharedArrayBuffer(4))
@@ -606,12 +635,24 @@ export async function stopPostgresParserThread(): Promise<void> {
   } catch {
     posted = false
   }
-  if (posted) await waitForRelayStop(done, RELAY_STOP_ACK_MS)
-  try {
-    await worker.terminate()
-  } catch {
-    // The thread has already exited.
-  }
+  // The worker is unref()'d and Atomics.waitAsync does not keep the event
+  // loop alive. This timer does, from the moment the stop starts until the
+  // relay thread has exited, including when the caller is a beforeExit handler.
+  const keepAlive = setInterval(() => {}, 1000)
+  stopInProgress = (async () => {
+    try {
+      if (posted) await waitForRelayStop(done, RELAY_STOP_ACK_MS)
+      try {
+        await worker.terminate()
+      } catch {
+        // The thread has already exited.
+      }
+    } finally {
+      clearInterval(keepAlive)
+      stopInProgress = undefined
+    }
+  })()
+  return stopInProgress
 }
 
 /** pgsql-ast-parser's `parse`, answered within `budget` or thrown. */

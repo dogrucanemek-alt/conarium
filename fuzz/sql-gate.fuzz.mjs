@@ -51,15 +51,14 @@ export function fuzz(data) {
   run('oracle', () => guardOracleQuery(sql, ORACLE))
 }
 
-// Teardown aborts while the Postgres relay thread is still alive. Stop that
-// thread once the loop is empty, and hold the process open until it has exited.
+// Needed so teardown does not abort with the Postgres relay thread still
+// alive. beforeExit runs once the loop is empty, which is when that thread
+// can still be stopped. stopPostgresParserThread keeps the process alive
+// until the thread has exited, so this handler does not keep a timer.
+// The flag skips the later beforeExit, after the stop has released the loop.
 let postgresRelayStopStarted = false
 process.on('beforeExit', () => {
   if (postgresRelayStopStarted) return
   postgresRelayStopStarted = true
-  const keepAlive = setInterval(() => {}, 1000)
-  stopPostgresParserThread().then(
-    () => clearInterval(keepAlive),
-    () => clearInterval(keepAlive),
-  )
+  void stopPostgresParserThread()
 })

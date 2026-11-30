@@ -36,6 +36,14 @@ const encode = new Function(
   `'use strict'\n${POSTGRES_PARSE_ENCODER_SOURCE}\nreturn encode\n`,
 )() as (value: unknown) => unknown
 
+/**
+ * Ref'd timers on this thread: `getActiveResourcesInfo` lists what keeps the
+ * event loop alive, so an unref'd timer is not counted.
+ */
+function refdTimeoutCount(): number {
+  return process.getActiveResourcesInfo().filter((resource) => resource === 'Timeout').length
+}
+
 function timed<T>(fn: () => T): { value?: T; error?: Error; ms: number } {
   const t0 = performance.now()
   try {
@@ -197,9 +205,13 @@ describe('the parse door under its budget', () => {
     expect(next.value).toHaveLength(1)
   }, 20_000)
 
-  it('starts again after the parser process is stopped', () => {
-    stopPostgresParserThread()
+  it('starts again after the parser process is stopped', async () => {
+    // The parse does not wait for the stop. The await is only so this stop
+    // has settled before a later test calls stopPostgresParserThread: a stop
+    // still in progress is the promise that later call joins.
+    const stopping = stopPostgresParserThread()
     expect(parsePostgresWithinBudget('SELECT 1')).toHaveLength(1)
+    await stopping
   })
 
   it('ends the relay thread after a parse, and the next parse is answered', async () => {
@@ -210,6 +222,72 @@ describe('the parse door under its budget', () => {
     expect(parsePostgresWithinBudget('SELECT 1')).toHaveLength(1)
     await expect(stopPostgresParserThread()).resolves.toBeUndefined()
     await expect(stopPostgresParserThread()).resolves.toBeUndefined()
+  })
+
+  it('two stops started together both wait until the relay thread has exited', async () => {
+    // A relay thread cannot exit during a microtask drain. Both calls share
+    // one promise, so neither can settle there, before that thread has exited.
+    // The parse afterwards is answered by a new relay.
+    expect(parsePostgresWithinBudget('SELECT 1')).toHaveLength(1)
+    const first = stopPostgresParserThread()
+    const second = stopPostgresParserThread()
+    expect(second).toBe(first)
+    let settled = false
+    first.then(
+      () => {
+        settled = true
+      },
+      () => {
+        settled = true
+      },
+    )
+    for (let i = 0; i < 16; i++) await Promise.resolve()
+    expect(settled).toBe(false)
+    await first
+    expect(settled).toBe(true)
+    expect(parsePostgresWithinBudget('SELECT 1')).toHaveLength(1)
+  })
+
+  it('a parse started while a stop is in progress is answered', async () => {
+    expect(parsePostgresWithinBudget('SELECT 1')).toHaveLength(1)
+    const stopping = stopPostgresParserThread()
+    let settled = false
+    stopping.then(
+      () => {
+        settled = true
+      },
+      () => {
+        settled = true
+      },
+    )
+    expect(parsePostgresWithinBudget('SELECT 1')).toHaveLength(1)
+    expect(settled).toBe(false)
+    await stopping
+    expect(parsePostgresWithinBudget('SELECT 1')).toHaveLength(1)
+  }, 20_000)
+
+  it('the stop keeps a ref until the relay thread has exited', async () => {
+    // The relay worker is unref()'d and Atomics.waitAsync does not ref the
+    // loop. The extra ref'd timer is what keeps beforeExit from ending the
+    // process before worker.terminate(). The timer is not exported; this
+    // counts ref'd Timeout handles. The extra one is gone once the promise
+    // settles.
+    expect(parsePostgresWithinBudget('SELECT 1')).toHaveLength(1)
+    const before = refdTimeoutCount()
+    let settled = false
+    const stopping = stopPostgresParserThread().then(
+      () => {
+        settled = true
+      },
+      () => {
+        settled = true
+      },
+    )
+    expect(settled).toBe(false)
+    expect(refdTimeoutCount()).toBeGreaterThan(before)
+    await stopping
+    expect(settled).toBe(true)
+    expect(refdTimeoutCount()).toBe(before)
   })
 
   it('depth parity with the parser', () => {
