@@ -1,5 +1,50 @@
 # Changelog
 
+## 0.3.10 - the Postgres gate no longer waits on a literal that does not close
+
+A fuzz run found 181 bytes that held the Postgres gate for over 50 seconds: an
+escape string (`E'`) with no closing quote, followed by a select list.
+pgsql-ast-parser's lexer retries its escape-string pattern in every combination
+before it reports the error, and each whitespace character after the opener
+about doubles that work. A `$$` block that does not close does the same.
+Parsing is synchronous, so the process answered nobody for that time, and any
+client allowed to call `query` could send the text. The MSSQL and Oracle gates
+denied the same bytes in 8 ms and 4 ms.
+
+The gate now reads the text once before the parser does and denies a statement
+in which a string, an escape string, a `$$` block or a quoted identifier does
+not close. It is a policy deny, as before. Its reason names the literal and its
+offset, where it used to carry the parser's line and column. The 181 bytes are
+denied in about 1 ms. The Postgres connector makes the same check on text it is
+handed directly.
+
+The parser's time also grows faster than the text on well-formed input:
+`SELECT * FROM t,t,t,…` took 0.3 s at 4,000 characters, 1.3 s at 8,000,
+3.4 s at 16,000 and 17 s with 1 GB of heap at 32,000. So the parse now runs in
+a process of its own with a budget of 1 s and 256 MB of heap, and a statement
+it does not finish within that budget is denied. A parse that exhausts the
+heap ends only that process. The gate waits for the parse, so one statement
+can still hold it for up to 1 s, and a query that arrives while the parser
+process restarts also waits for that process to start. The Postgres
+connector parses under the same budget.
+
+The gate also denies a statement longer than 8,192 characters, before any
+other check reads the text. A deployment that sends longer statements through
+the Postgres gate will see them denied. The MSSQL and Oracle gates are not
+changed.
+
+The pre-scan reads literals the way the parser's lexer does, including the
+retry that ends an escape string at its last doubled quote, so it denies only
+a statement the parser could not read either. Within the length bound, a
+statement the parser read before this release is decided as before, unless
+its parse does not finish within the budget.
+`LIMITATIONS.md` states the bound, the budget and the refusals.
+
+Dependencies: `postgres` moves from 3.4.9 to 4.1.1, `re2js` from 2.8.7 to
+2.10.0, `@eslint-community/regexpp` from 4.12.2 to 4.12.3 and
+`@guanmingchiu/sqlparser-ts`, the Oracle gate's parser, from 0.63.0 to 0.64.0;
+the mask package follows `re2js` and `regexpp`.
+
 ## 0.3.9 - a boundary item over the bound either way is observed-without-receipt
 
 When a boundary item's `exceededIfAdmitted` is `true`, the item is over the

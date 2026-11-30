@@ -26,6 +26,7 @@ import {
   parsePostgresSql,
   postgresLimitTarget,
 } from './sql-gate/postgres.js'
+import { postgresLengthRefusal } from './sql-gate/postgres-prescan.js'
 import {
   findWriteToken,
   hasRowLockClause,
@@ -408,6 +409,10 @@ export class Governance {
 
   guardQuery(sql: string): GuardedQuery {
     const emptyState = this.createAnalysisState()
+    // The length bound comes before any other work on the text, so a long
+    // statement is denied without being trimmed, folded or scanned.
+    const tooLong = postgresLengthRefusal(sql)
+    if (tooLong) this.deny(emptyState, `Failed to parse SQL: ${tooLong}`)
     const norm = normalizedSqlHead(sql)
     if (!isSelectOrWith(norm)) {
       this.deny(emptyState, 'Only read-only SELECT/WITH queries are permitted.')

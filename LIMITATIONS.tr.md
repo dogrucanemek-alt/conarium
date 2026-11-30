@@ -38,6 +38,9 @@ Bu bir dağıtılan veritabanı istemcisi değil, ikinci ayrıştırıcı katman
 Oracle synonym hedefini çözmez: allow-list’teki ad, parser’ın gördüğü addır, taban tablo değil. Veritabanı bağlantısı (`table@dblink`) reddedilir. `ROWNUM` reddedilir (satır tavanı değildir).
 MSSQL veya Oracle konnektörü yok. Operatör kendi çalıştırıcısını takabilir (`connectors[].type: custom-sql`); çalıştırıcıya yalnız kapıdan geçmiş SQL gider. Bu yolda `policy.dialect` zorunludur — yoksa postgres varsayılanı uygulanmaz. Kapı üç lehçeyi yönetir; bağlantıyı operatör getirir.
 Ayrıştırıcılar: Postgres `pgsql-ast-parser` · MSSQL `node-sql-parser` (transactsql) · Oracle `@guanmingchiu/sqlparser-ts`.
+Postgres kapısı en çok 8.192 karakterlik (UTF-16 kod birimi) bir ifadeyi ayrıştırır; daha uzununu başka hiçbir denetim okumadan reddeder. Ayrıştırma kendi sürecinde, 1 sn ve 256 MB yığın belleği bütçesiyle çalışır; bu bütçe içinde bitmeyen ifade reddedilir ve yığını tüketen bir ayrıştırma yalnız o süreci bitirir. Bir sorgu kapının ayrıştırması için en çok 1 sn, bağlayıcınınki için en çok 1 sn bekleyebilir ve ayrıştırıcı süreci yeniden başlarken gelen bir sorgu o sürecin başlamasını da bekler. Postgres bağlayıcısı kapının çıktısını çalıştırmadan önce, tek bir salt okuma ifadesi olduğunu denetlemek için aynı bütçeyle yeniden ayrıştırır. Ayrıştırıcısının süresi ve belleği metinden hızlı büyür.
+Postgres kapısı; bir dizgisi, kaçış dizgisi (`E'…'`), `$$` bloğu ya da tırnaklı tanımlayıcısı, o ayrıştırıcının sözcük çözümleyicisinin okuduğu biçimde kapanamayan ifadeyi ayrıştırıcı okumadan reddeder. Sözcük çözümleyici blok yorumların içini de okur; bu yüzden `/* … */` yorumundaki bir kesme işareti, yorum dışındaki gibi bir dizgi açar ve sonraki bir tırnak o dizgiyi kapatmazsa ifade reddedilir. `--` yorumu okunmaz.
+MSSQL ve Oracle kapılarında uzunluk sınırı yok.
 
 ## Çıplak 9 haneli ABD SSN içerik dedektörü değil
 <!-- s: bare-ssn -->
