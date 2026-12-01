@@ -76,6 +76,24 @@ jobs:
       # Kapsam dogru olsun diye daraltildi, sonuc guzellesmesi icin degil.
       - name: npm audit (production tree, high+ blocks)
         run: npm audit --omit=dev --audit-level=high
+      # People clone the repository and run the examples, and the step above
+      # reads only the root lockfile. On 2026-12-01 a critical cross-spawn stayed
+      # in examples/missing-record-demo after the root and starter-kit lockfiles
+      # were fixed, and no check here failed. Every examples/*/package-lock.json
+      # is read, so a new directory directly under examples/ with its own
+      # package-lock.json is covered without editing this step. No --omit=dev:
+      # running an example installs its whole tree. --package-lock-only: this job
+      # installs no example.
+      - name: npm audit (example lockfiles, high+ blocks)
+        run: |
+          status=0
+          for lock in examples/*/package-lock.json; do
+            dir=${lock%/package-lock.json}
+            echo "::group::$dir"
+            (cd "$dir" && npm audit --package-lock-only --audit-level=high) || status=1
+            echo "::endgroup::"
+          done
+          exit $status
       # Gitleaks runs HERE, not as its own job. As a third parallel job it never
       # got a runner — queued indefinitely on two separate runs, then cancelled,
       # with no steps ever created. Two jobs start reliably; a third did not.
