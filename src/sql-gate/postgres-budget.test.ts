@@ -8,8 +8,9 @@
  * with the gate's own budget.
  */
 import vm from 'node:vm'
+import { Worker } from 'node:worker_threads'
 import { parse, toSql } from 'pgsql-ast-parser'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { PostgresConnector } from '../connectors/postgres.js'
 import { Governance, PolicyError } from '../governance.js'
 import { getOwn } from '../safe-object.js'
@@ -35,14 +36,6 @@ const GATE = new Governance({
 const encode = new Function(
   `'use strict'\n${POSTGRES_PARSE_ENCODER_SOURCE}\nreturn encode\n`,
 )() as (value: unknown) => unknown
-
-/**
- * Ref'd timers on this thread: `getActiveResourcesInfo` lists what keeps the
- * event loop alive, so an unref'd timer is not counted.
- */
-function refdTimeoutCount(): number {
-  return process.getActiveResourcesInfo().filter((resource) => resource === 'Timeout').length
-}
 
 function timed<T>(fn: () => T): { value?: T; error?: Error; ms: number } {
   const t0 = performance.now()
@@ -268,26 +261,63 @@ describe('the parse door under its budget', () => {
 
   it('the stop keeps a ref until the relay thread has exited', async () => {
     // The relay worker is unref()'d and Atomics.waitAsync does not ref the
-    // loop. The extra ref'd timer is what keeps beforeExit from ending the
-    // process before worker.terminate(). The timer is not exported; this
-    // counts ref'd Timeout handles. The extra one is gone once the promise
-    // settles.
+    // loop, so the ref'd interval the stop starts is what keeps beforeExit
+    // from ending the process before worker.terminate(). The test follows
+    // that interval itself, because other timers on this thread can start or
+    // end while the stop runs. At the clearInterval call it records whether
+    // the interval is still ref'd and whether the relay has emitted 'exit'.
+    // Node keeps hasRef() true after a timer is cleared, so the end of the
+    // interval is seen at that call.
     expect(parsePostgresWithinBudget('SELECT 1')).toHaveLength(1)
-    const before = refdTimeoutCount()
-    let settled = false
-    const stopping = stopPostgresParserThread().then(
-      () => {
-        settled = true
-      },
-      () => {
-        settled = true
-      },
-    )
-    expect(settled).toBe(false)
-    expect(refdTimeoutCount()).toBeGreaterThan(before)
-    await stopping
-    expect(settled).toBe(true)
-    expect(refdTimeoutCount()).toBe(before)
+    const realTerminate = Worker.prototype.terminate
+    const realClearInterval = globalThis.clearInterval
+    let relayExited = false
+    const atClear: Array<{ handle: unknown; refd: boolean; relayExited: boolean }> = []
+    try {
+      vi.spyOn(Worker.prototype, 'terminate').mockImplementation(function (this: Worker) {
+        this.once('exit', () => {
+          relayExited = true
+        })
+        return realTerminate.call(this)
+      })
+      vi.spyOn(globalThis, 'clearInterval').mockImplementation((handle) => {
+        const timer = handle as NodeJS.Timeout | undefined
+        const refd = typeof timer?.hasRef === 'function' && timer.hasRef()
+        atClear.push({ handle, refd, relayExited })
+        realClearInterval(handle)
+      })
+      const setSpy = vi.spyOn(globalThis, 'setInterval')
+      let settled = false
+      const stopping = stopPostgresParserThread().then(
+        () => {
+          settled = true
+        },
+        () => {
+          settled = true
+        },
+      )
+      const intervals = setSpy.mock.results.map((result) => result.value as NodeJS.Timeout)
+      setSpy.mockRestore()
+      const clearOf = (interval: NodeJS.Timeout) => atClear.find((entry) => entry.handle === interval)
+      expect(settled).toBe(false)
+      expect(relayExited).toBe(false)
+      expect(intervals.length).toBeGreaterThan(0)
+      for (const interval of intervals) {
+        expect(interval.hasRef()).toBe(true)
+        expect(clearOf(interval)).toBeUndefined()
+      }
+      await stopping
+      expect(settled).toBe(true)
+      expect(relayExited).toBe(true)
+      for (const interval of intervals) {
+        const entry = clearOf(interval)
+        expect(entry).toBeDefined()
+        expect(entry?.refd).toBe(true)
+        expect(entry?.relayExited).toBe(true)
+      }
+    } finally {
+      vi.restoreAllMocks()
+    }
   })
 
   it('depth parity with the parser', () => {
