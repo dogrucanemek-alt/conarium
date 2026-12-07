@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.3.11 - dependencies only
+
+No decision the gate makes changes in this release.
+
+`tar` under the fuzzer moves to 8.1.4. `@jazzer.js/core` 4.0.0 reached
+`tar` 7.5.22 through `cmake-js` 8.0.0, and the open `tar` advisories are fixed
+only in `tar` 8. Neither package has a release that moves to `tar` 8, so an
+`overrides` entry sets `tar` ^8.0.2 under `cmake-js`. These are development
+dependencies: the published package does not install them, and `cmake-js` runs
+only when the fuzzer is built from source, which `npm ci` does not do because
+the fuzzer ships prebuilt binaries. `npm audit` reports no vulnerabilities.
+
+`@eslint-community/regexpp` moves from 4.12.3 to 4.12.4 in `@conarium-ai/core`
+and in `@conarium-ai/mask`, which pins the same version. `postgres` moves from
+4.1.1 to 4.2.0. Since v0.3.10, `cross-spawn` also moved from 7.0.6 to 7.1.2
+in the root lockfile and in both examples.
+
 ## 0.3.10 - the Postgres gate no longer waits on a literal that does not close
 
 A fuzz run found 181 bytes that held the Postgres gate for over 50 seconds: an
