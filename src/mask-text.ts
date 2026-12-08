@@ -9,7 +9,8 @@ import type { DetectorToggles } from './types.js'
 import { apply, detect, type Span, type SpanClass } from './mask/core.js'
 import { beltCover } from './mask/belt.js'
 import { maskNumericPii } from './mask/legacy_0254/digit_pii.js'
-import { maskIbansInText } from './mask/legacy_0254/iban.js'
+import { ibanMod97Ok, looksLikeIban, maskIbansInText, normalizeIban } from './mask/legacy_0254/iban.js'
+import { maskSensitiveText as legacyMaskSensitiveText } from './mask/legacy_0254/legacy_mask_text.js'
 import { detectSpeechSpans } from './mask/speech.js'
 
 export interface MaskTextOptions {
@@ -258,9 +259,11 @@ function isAsciiLetter(c: number): boolean {
 /**
  * 0.2.54's formatted-phone pattern starts with an optional 1–3 digit prefix
  * (`legacy_0254/digit_pii.ts`). After a reference `tx-1004-0` that prefix is
- * the reference's last digit. Trim it only when the remainder is a phone the
- * core also covers, or the frozen phone pass emits those same digits once the
- * prefix digit is gone. Otherwise the digit stays inside the belt span.
+ * the reference's last digit. Trim it only when the word that ends with that
+ * digit is a reference, at least one digit follows it, and the remainder is a
+ * phone the core also covers, or the frozen phone pass emits those same digits
+ * once the prefix digit is gone. A value that merely ends in one digit keeps
+ * that digit inside the belt span.
  */
 function dropReferenceDigitBeforePhone(
   text: string,
@@ -278,6 +281,8 @@ function dropReferenceDigitBeforePhone(
   let j = start + 2
   while (j < end && isShapeWs(text.charCodeAt(j))) j++
   if (j >= end) return sp
+  if (!isReferenceToken(tokenThrough(text, start))) return sp
+  if (!hasDigit(text, j, end)) return sp
   const rest = { start: j, end }
   if (corePhoneCovers(core, rest) || legacyPhoneEmitsSameDigits(text, start, rest)) return rest
   return sp
@@ -351,11 +356,12 @@ function isShapeWs(c: number): boolean {
  * the digit proof below would pass with nothing to check and the belt would
  * uncover a value the core never saw. Crossing a space is required.
  *
- * Drop the span only when both proofs hold. The span must be exactly one
+ * Drop the span only when every proof holds. The span must be exactly one
  * the frozen 0.2.54 IBAN pass emits (`legacy_0254/iban.ts`); a span from
- * any other legacy detector stays. Every digit outside the first
- * whitespace-delimited token must sit inside a core span. An uncovered
- * digit keeps the belt span.
+ * any other legacy detector stays. The first token must be a reference,
+ * not itself a value. At least one digit must follow that token, and every
+ * such digit must sit inside a core span. An empty proof, or a first token
+ * that is PII, keeps the belt span.
  */
 function beltSpanIsHyphenCountryAcrossWords(text: string, sp: { start: number; end: number }): boolean {
   const start = sp.start
@@ -384,7 +390,94 @@ function dropProvenFalseIban(
     }
   }
   if (!exact) return false
+  if (!isReferenceToken(firstTokenOf(text, sp.start, sp.end))) return false
   return digitsPastReferenceCovered(text, sp, core)
+}
+
+// `tx-1004-a`: letters, a hyphen, alphanumerics, and at most one further hyphen.
+function referenceShape(token: string): boolean {
+  let i = 0
+  if (i >= token.length || !isAsciiLetter(token.charCodeAt(i))) return false
+  while (i < token.length && isAsciiLetter(token.charCodeAt(i))) i++
+  if (i >= token.length || token.charCodeAt(i) !== 45) return false
+  i++
+  const head = i
+  while (i < token.length && isAlnumCode(token.charCodeAt(i))) i++
+  if (i === head) return false
+  if (i === token.length) return true
+  if (token.charCodeAt(i) !== 45) return false
+  i++
+  const tail = i
+  while (i < token.length && isAlnumCode(token.charCodeAt(i))) i++
+  return i > tail && i === token.length
+}
+
+function isAlnumCode(c: number): boolean {
+  return (c >= 48 && c <= 57) || isAsciiLetter(c)
+}
+
+// Eight digits in total, and no run longer than six. A card or an account
+// number fails closed and the belt span stays.
+function referenceDigitsOk(token: string): boolean {
+  let total = 0
+  let run = 0
+  for (let i = 0; i < token.length; i++) {
+    const c = token.charCodeAt(i)
+    if (c >= 48 && c <= 57) {
+      total++
+      run++
+      if (total > 8 || run > 6) return false
+    } else {
+      run = 0
+    }
+  }
+  return true
+}
+
+function referenceIbanClear(token: string): boolean {
+  const normalized = normalizeIban(token)
+  return !looksLikeIban(normalized) && !ibanMod97Ok(normalized)
+}
+
+// Run on the token alone. A span from the core, or a mask from any frozen
+// 0.2.54 detector, means the token is a value. IP is included so a detector
+// that the field left off cannot sneak a value through as a reference.
+function detectorEmitsOnToken(token: string): boolean {
+  const found = detect(token, { detectors: { ip: true } })
+  if (found.wholeField) return true
+  for (let i = 0; i < found.spans.length; i++) {
+    if (found.spans[i].end > found.spans[i].start) return true
+  }
+  return legacyMaskSensitiveText(token, { detectors: { ip: true } }) !== token
+}
+
+function isReferenceToken(token: string): boolean {
+  return (
+    referenceShape(token) &&
+    referenceDigitsOk(token) &&
+    referenceIbanClear(token) &&
+    !detectorEmitsOnToken(token)
+  )
+}
+
+function firstTokenOf(text: string, start: number, end: number): string {
+  let i = start
+  while (i < end && !isShapeWs(text.charCodeAt(i))) i++
+  return text.slice(start, i)
+}
+
+function tokenThrough(text: string, index: number): string {
+  let start = index
+  while (start > 0 && !isShapeWs(text.charCodeAt(start - 1))) start--
+  return text.slice(start, index + 1)
+}
+
+function hasDigit(text: string, start: number, end: number): boolean {
+  for (let i = start; i < end; i++) {
+    const c = text.charCodeAt(i)
+    if (c >= 48 && c <= 57) return true
+  }
+  return false
 }
 
 function digitsPastReferenceCovered(
@@ -396,13 +489,15 @@ function digitsPastReferenceCovered(
   while (tokenEnd < sp.end && !isShapeWs(text.charCodeAt(tokenEnd))) tokenEnd++
   const merged = mergeIntervals(core)
   let k = 0
+  let saw = false
   for (let i = tokenEnd; i < sp.end; i++) {
     const c = text.charCodeAt(i)
     if (c < 48 || c > 57) continue
+    saw = true
     while (k < merged.length && merged[k].end <= i) k++
     if (k >= merged.length || merged[k].start > i) return false
   }
-  return true
+  return saw
 }
 
 function mergeIntervals(spans: readonly { start: number; end: number }[]): { start: number; end: number }[] {
