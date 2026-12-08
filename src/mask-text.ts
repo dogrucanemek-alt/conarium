@@ -8,6 +8,8 @@ import type { CompiledCustomPattern } from './custom_patterns.js'
 import type { DetectorToggles } from './types.js'
 import { apply, detect, type Span, type SpanClass } from './mask/core.js'
 import { beltCover } from './mask/belt.js'
+import { maskNumericPii } from './mask/legacy_0254/digit_pii.js'
+import { maskIbansInText } from './mask/legacy_0254/iban.js'
 import { detectSpeechSpans } from './mask/speech.js'
 
 export interface MaskTextOptions {
@@ -256,12 +258,14 @@ function isAsciiLetter(c: number): boolean {
 /**
  * 0.2.54's formatted-phone pattern starts with an optional 1–3 digit prefix
  * (`legacy_0254/digit_pii.ts`). After a reference `tx-1004-0` that prefix is
- * the reference's last digit, and the mask becomes `tx-1004-[MASKED_PII]`.
- * Drop that one digit and the space; the phone value stays covered.
+ * the reference's last digit. Trim it only when the remainder is a phone the
+ * core also covers, or the frozen phone pass emits those same digits once the
+ * prefix digit is gone. Otherwise the digit stays inside the belt span.
  */
 function dropReferenceDigitBeforePhone(
   text: string,
   sp: { start: number; end: number },
+  core: readonly Span[],
 ): { start: number; end: number } | null {
   const start = sp.start
   const end = sp.end
@@ -270,26 +274,88 @@ function dropReferenceDigitBeforePhone(
   const digit = text.charCodeAt(start)
   if (digit < 48 || digit > 57) return sp
   const sep = text.charCodeAt(start + 1)
-  if (sep !== 32 && sep !== 9 && sep !== 10 && sep !== 13) return sp
+  if (!isShapeWs(sep)) return sp
   let j = start + 2
-  while (j < end) {
-    const c = text.charCodeAt(j)
-    if (c !== 32 && c !== 9 && c !== 10 && c !== 13) break
-    j++
+  while (j < end && isShapeWs(text.charCodeAt(j))) j++
+  if (j >= end) return sp
+  const rest = { start: j, end }
+  if (corePhoneCovers(core, rest) || legacyPhoneEmitsSameDigits(text, start, rest)) return rest
+  return sp
+}
+
+// The formatted pattern in legacy_0254/digit_pii.ts. All-digit matches are
+// refused there and classified by the digit-run pass instead: 10 digits, or
+// 11 digits starting with 0, are phones.
+const LEGACY_PHONE_FORMATTED =
+  /(?<!\d)(?:\+?\d{1,3}[\s-]?)?\(?\d{3}\)?[\s-]?\d{3}[\s-]?\d{4}(?!\d)/g
+
+function corePhoneCovers(core: readonly Span[], rest: { start: number; end: number }): boolean {
+  if (rest.end <= rest.start) return false
+  for (let i = rest.start; i < rest.end; i++) {
+    let inside = false
+    for (let s = 0; s < core.length; s++) {
+      const sp = core[s]
+      if (sp.cls !== 'phone' || i < sp.start || i >= sp.end) continue
+      inside = true
+      break
+    }
+    if (!inside) return false
   }
-  if (j >= end) return null
-  return { start: j, end }
+  return true
+}
+
+function legacyPhoneEmitsSameDigits(
+  text: string,
+  prefixAt: number,
+  rest: { start: number; end: number },
+): boolean {
+  const want = digitsBetween(text, rest.start, rest.end)
+  if (!want) return false
+  const without = text.slice(0, prefixAt) + text.slice(prefixAt + 1)
+  const masked = maskNumericPii(without).text
+  const spans = spansReplacedBy(without, masked, PII)
+  if (!spans) return false
+  for (let i = 0; i < spans.length; i++) {
+    const sp = spans[i]
+    if (digitsBetween(without, sp.start, sp.end) !== want) continue
+    if (sliceIsLegacyPhone(without, sp.start, sp.end)) return true
+  }
+  return false
+}
+
+function sliceIsLegacyPhone(text: string, start: number, end: number): boolean {
+  const digits = digitsBetween(text, start, end)
+  if (digits.length === 10) return true
+  if (digits.length === 11 && digits.charCodeAt(0) === 48) return true
+  const slice = text.slice(start, end)
+  if (/^\d+$/.test(slice)) return false
+  const re = new RegExp(LEGACY_PHONE_FORMATTED.source, 'g')
+  let match: RegExpExecArray | null
+  while ((match = re.exec(text)) !== null) {
+    if (match.index === start && match.index + match[0].length === end) return true
+    if (re.lastIndex === match.index) {
+      re.lastIndex = match.index + 1
+      if (re.lastIndex > text.length) break
+    }
+  }
+  return false
+}
+
+function isShapeWs(c: number): boolean {
+  return c === 32 || c === 9 || c === 10 || c === 13
 }
 
 /**
- * 0.2.54's IBAN anchor is `/[A-Za-z]{2}[\s-]*\d{2}/` (`legacy_0254/iban.ts`).
- * The hyphen in that class reads `tx-10` inside a reference `tx-1004-a` as a
- * country code and check digits. The same class then walks spaces, so the
- * candidate crosses the next words and stops where mod-97 happens to pass
- * (`TX1004ATCKN10000000450IB`, inside the word `iban`). That span is not an
- * IBAN value. The core still masks a real TCKN, IBAN and phone inside it.
- * A hyphenated token with no space stays on the belt: a single token that
- * 0.2.54 masked is still masked.
+ * Shape is only the candidate class: two ASCII letters, a hyphen, and a
+ * later space (`tx-1004-a tckn …`). A compact IBAN has no second token, so
+ * the digit proof below would pass with nothing to check and the belt would
+ * uncover a value the core never saw. Crossing a space is required.
+ *
+ * Drop the span only when both proofs hold. The span must be exactly one
+ * the frozen 0.2.54 IBAN pass emits (`legacy_0254/iban.ts`); a span from
+ * any other legacy detector stays. Every digit outside the first
+ * whitespace-delimited token must sit inside a core span. An uncovered
+ * digit keeps the belt span.
  */
 function beltSpanIsHyphenCountryAcrossWords(text: string, sp: { start: number; end: number }): boolean {
   const start = sp.start
@@ -298,10 +364,167 @@ function beltSpanIsHyphenCountryAcrossWords(text: string, sp: { start: number; e
   if (!isAsciiLetter(text.charCodeAt(start)) || !isAsciiLetter(text.charCodeAt(start + 1))) return false
   if (text.charCodeAt(start + 2) !== 45) return false
   for (let i = start + 3; i < end; i++) {
-    const c = text.charCodeAt(i)
-    if (c === 32 || c === 9 || c === 10 || c === 13) return true
+    if (isShapeWs(text.charCodeAt(i))) return true
   }
   return false
+}
+
+function dropProvenFalseIban(
+  text: string,
+  sp: { start: number; end: number },
+  ibanSpans: readonly { start: number; end: number }[] | null,
+  core: readonly Span[],
+): boolean {
+  if (!ibanSpans) return false
+  let exact = false
+  for (let i = 0; i < ibanSpans.length; i++) {
+    if (ibanSpans[i].start === sp.start && ibanSpans[i].end === sp.end) {
+      exact = true
+      break
+    }
+  }
+  if (!exact) return false
+  return digitsPastReferenceCovered(text, sp, core)
+}
+
+function digitsPastReferenceCovered(
+  text: string,
+  sp: { start: number; end: number },
+  core: readonly Span[],
+): boolean {
+  let tokenEnd = sp.start
+  while (tokenEnd < sp.end && !isShapeWs(text.charCodeAt(tokenEnd))) tokenEnd++
+  const merged = mergeIntervals(core)
+  let k = 0
+  for (let i = tokenEnd; i < sp.end; i++) {
+    const c = text.charCodeAt(i)
+    if (c < 48 || c > 57) continue
+    while (k < merged.length && merged[k].end <= i) k++
+    if (k >= merged.length || merged[k].start > i) return false
+  }
+  return true
+}
+
+function mergeIntervals(spans: readonly { start: number; end: number }[]): { start: number; end: number }[] {
+  const raw: { start: number; end: number }[] = []
+  for (let i = 0; i < spans.length; i++) {
+    if (spans[i].end > spans[i].start) raw.push({ start: spans[i].start, end: spans[i].end })
+  }
+  raw.sort((a, b) => a.start - b.start || a.end - b.end)
+  const merged: { start: number; end: number }[] = []
+  for (let i = 0; i < raw.length; i++) {
+    const iv = raw[i]
+    const cur = merged[merged.length - 1]
+    if (!cur || iv.start > cur.end) merged.push({ start: iv.start, end: iv.end })
+    else if (iv.end > cur.end) cur.end = iv.end
+  }
+  return merged
+}
+
+function legacyIbanSpans(text: string): { start: number; end: number }[] | null {
+  const masked = maskIbansInText(text).text
+  if (masked === text) return []
+  return spansReplacedBy(text, masked, PII)
+}
+
+const ALIGN_STEP_CAP = 80
+
+/** Ranges a masker replaced with `token`. Null when more than one alignment fits, or none does. */
+function spansReplacedBy(
+  source: string,
+  masked: string,
+  token: string,
+): { start: number; end: number }[] | null {
+  if (masked === source) return []
+  if (source.includes(token)) return null
+  const literals: string[] = []
+  let i = 0
+  while (i <= masked.length) {
+    const at = i === masked.length ? -1 : masked.indexOf(token, i)
+    if (at < 0) {
+      literals.push(masked.slice(i))
+      break
+    }
+    literals.push(masked.slice(i, at))
+    i = at + token.length
+    if (i === masked.length) {
+      literals.push('')
+      break
+    }
+  }
+  if (literals.length < 2) return null
+  if (!source.startsWith(literals[0])) return null
+  const last = literals[literals.length - 1]
+  if (!source.endsWith(last)) return null
+  const suffixAt = source.length - last.length
+  if (suffixAt < literals[0].length) return null
+
+  const found: { start: number; end: number }[][] = []
+  const spans: { start: number; end: number }[] = []
+  let steps = 0
+  let capped = false
+  const walk = (nextLit: number, spanStart: number): void => {
+    if (capped || found.length > 1) return
+    steps++
+    if (steps > ALIGN_STEP_CAP) {
+      capped = true
+      return
+    }
+    if (nextLit === literals.length - 1) {
+      if (spanStart < suffixAt) {
+        spans.push({ start: spanStart, end: suffixAt })
+        found.push(spans.slice())
+        spans.pop()
+      }
+      return
+    }
+    const piece = literals[nextLit]
+    if (piece.length === 0) return
+    let from = spanStart + 1
+    while (!capped && found.length < 2) {
+      const at = source.indexOf(piece, from)
+      if (at < 0 || at + piece.length > suffixAt) break
+      if (at <= spanStart) {
+        from = at + 1
+        continue
+      }
+      spans.push({ start: spanStart, end: at })
+      walk(nextLit + 1, at + piece.length)
+      spans.pop()
+      from = at + 1
+    }
+  }
+  walk(1, literals[0].length)
+  if (capped || found.length !== 1) return null
+  const chosen = found[0]
+  if (reconstruct(source, chosen, token) !== masked) return null
+  return chosen
+}
+
+function reconstruct(
+  source: string,
+  spans: readonly { start: number; end: number }[],
+  token: string,
+): string {
+  let out = ''
+  let cursor = 0
+  for (let i = 0; i < spans.length; i++) {
+    const sp = spans[i]
+    if (sp.start < cursor || sp.end < sp.start || sp.end > source.length) return ''
+    out += source.slice(cursor, sp.start) + token
+    cursor = sp.end
+  }
+  out += source.slice(cursor)
+  return out
+}
+
+function digitsBetween(text: string, start: number, end: number): string {
+  let d = ''
+  for (let i = start; i < end; i++) {
+    const c = text.charCodeAt(i)
+    if (c >= 48 && c <= 57) d += text[i]
+  }
+  return d
 }
 
 function coreToApply(spans: readonly Span[], only: readonly SpanClass[] | undefined): readonly Span[] {
@@ -375,10 +598,14 @@ export function maskField(text: string, opts: MaskFieldOptions): {
     if (whole) return wholeFieldResult(whole, byClass, classes)
     const coreApplied = coreToApply(detected.spans, opts.only)
     const beltSpans: { start: number; end: number }[] = []
+    let ibanSpans: { start: number; end: number }[] | null | undefined
     for (let i = 0; i < belt.spans.length; i++) {
       const sp = belt.spans[i]
-      if (beltSpanIsHyphenCountryAcrossWords(normalized, sp)) continue
-      const trimmed = dropReferenceDigitBeforePhone(normalized, sp)
+      if (beltSpanIsHyphenCountryAcrossWords(normalized, sp)) {
+        if (ibanSpans === undefined) ibanSpans = legacyIbanSpans(normalized)
+        if (dropProvenFalseIban(normalized, sp, ibanSpans, detected.spans)) continue
+      }
+      const trimmed = dropReferenceDigitBeforePhone(normalized, sp, detected.spans)
       if (trimmed && trimmed.end > trimmed.start) beltSpans.push(trimmed)
     }
     const beltRanges = speechUnclassified.length === 0
