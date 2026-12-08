@@ -249,6 +249,61 @@ function absorbSpeech(spans: Span[], extra: readonly Span[]): void {
   }
 }
 
+function isAsciiLetter(c: number): boolean {
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+/**
+ * 0.2.54's formatted-phone pattern starts with an optional 1–3 digit prefix
+ * (`legacy_0254/digit_pii.ts`). After a reference `tx-1004-0` that prefix is
+ * the reference's last digit, and the mask becomes `tx-1004-[MASKED_PII]`.
+ * Drop that one digit and the space; the phone value stays covered.
+ */
+function dropReferenceDigitBeforePhone(
+  text: string,
+  sp: { start: number; end: number },
+): { start: number; end: number } | null {
+  const start = sp.start
+  const end = sp.end
+  if (start <= 0 || end - start < 3 || end > text.length) return sp
+  if (text.charCodeAt(start - 1) !== 45) return sp
+  const digit = text.charCodeAt(start)
+  if (digit < 48 || digit > 57) return sp
+  const sep = text.charCodeAt(start + 1)
+  if (sep !== 32 && sep !== 9 && sep !== 10 && sep !== 13) return sp
+  let j = start + 2
+  while (j < end) {
+    const c = text.charCodeAt(j)
+    if (c !== 32 && c !== 9 && c !== 10 && c !== 13) break
+    j++
+  }
+  if (j >= end) return null
+  return { start: j, end }
+}
+
+/**
+ * 0.2.54's IBAN anchor is `/[A-Za-z]{2}[\s-]*\d{2}/` (`legacy_0254/iban.ts`).
+ * The hyphen in that class reads `tx-10` inside a reference `tx-1004-a` as a
+ * country code and check digits. The same class then walks spaces, so the
+ * candidate crosses the next words and stops where mod-97 happens to pass
+ * (`TX1004ATCKN10000000450IB`, inside the word `iban`). That span is not an
+ * IBAN value. The core still masks a real TCKN, IBAN and phone inside it.
+ * A hyphenated token with no space stays on the belt: a single token that
+ * 0.2.54 masked is still masked.
+ */
+function beltSpanIsHyphenCountryAcrossWords(text: string, sp: { start: number; end: number }): boolean {
+  const start = sp.start
+  const end = sp.end
+  if (end - start < 4 || start < 0 || end > text.length) return false
+  if (!isAsciiLetter(text.charCodeAt(start)) || !isAsciiLetter(text.charCodeAt(start + 1))) return false
+  if (text.charCodeAt(start + 2) !== 45) return false
+  for (let i = start + 3; i < end; i++) {
+    const c = text.charCodeAt(i)
+    if (c === 32 || c === 9 || c === 10 || c === 13) return true
+  }
+  return false
+}
+
 function coreToApply(spans: readonly Span[], only: readonly SpanClass[] | undefined): readonly Span[] {
   if (!only) return spans
   const allow = new Set(only)
@@ -319,9 +374,16 @@ export function maskField(text: string, opts: MaskFieldOptions): {
     const whole = preferToken(detected.wholeField?.token, belt.wholeField, rules)
     if (whole) return wholeFieldResult(whole, byClass, classes)
     const coreApplied = coreToApply(detected.spans, opts.only)
+    const beltSpans: { start: number; end: number }[] = []
+    for (let i = 0; i < belt.spans.length; i++) {
+      const sp = belt.spans[i]
+      if (beltSpanIsHyphenCountryAcrossWords(normalized, sp)) continue
+      const trimmed = dropReferenceDigitBeforePhone(normalized, sp)
+      if (trimmed && trimmed.end > trimmed.start) beltSpans.push(trimmed)
+    }
     const beltRanges = speechUnclassified.length === 0
-      ? belt.spans
-      : belt.spans.concat(speechUnclassified)
+      ? beltSpans
+      : beltSpans.concat(speechUnclassified)
     const beltOnly = beltOnlySpans(detected.spans, beltRanges)
     const applied = apply(normalized, coreApplied.concat(beltOnly))
     return {
