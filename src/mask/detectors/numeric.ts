@@ -6,10 +6,8 @@ import { tcknChecksumOk } from '../../tckn.js'
 import type { Span, SpanClass } from '../core.js'
 
 const PII = '[MASKED_PII]'
-// A hyphen before the first digit is a reference tail (`tx-1004-0`), not the
-// start of a calling-code prefix. `(?<!\d)` alone lets that digit join the phone.
 const PHONE_FORMATTED =
-  /(?<![\d-])(?:\+?\d{1,3}[\s-]?)?\(?\d{3}\)?[\s-]?\d{3}[\s-]?\d{4}(?!\d)/g
+  /(?<!\d)(?:\+?\d{1,3}[\s-]?)?\(?\d{3}\)?[\s-]?\d{3}[\s-]?\d{4}(?!\d)/g
 const TR_MOBILE_322 = /(?<!\d)\+90[\s-]5\d{2}[\s-]\d{3}[\s-]\d{2}[\s-]\d{2}(?!\d)/g
 
 type Strength = 'checksummed' | 'shape-only'
@@ -189,29 +187,6 @@ export function detectNumericSpans(text: string): Span[] {
         continue
       }
       if (isGroup(c) && i + 1 < text.length && isDigit(text[i + 1]) && !blocked(i + 1)) {
-        // `tx-1004-0 0555000004`: the hyphen already put the reference's last
-        // digit in this run, and the next word is a whole phone. Stop before
-        // the space so that phone is classified on its own. A space with no
-        // hyphen (`2024 02321234567`) stays one run; a shape-only number there
-        // is not a window and must stay visible.
-        if (c === ' ' || c === '\t' || c === '\n' || c === '\r') {
-          let sawHyphen = false
-          for (let k = start; k < i; k++) {
-            if (text.charCodeAt(k) === 45) {
-              sawHyphen = true
-              break
-            }
-          }
-          if (sawHyphen) {
-            let j = i + 1
-            let ahead = 0
-            while (j < text.length && isDigit(text[j])) {
-              ahead++
-              j++
-            }
-            if (ahead >= 10) break
-          }
-        }
         i++
         continue
       }

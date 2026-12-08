@@ -114,11 +114,7 @@ export function prepareIbanPass(text: string, opts: MaskIbanOpts = {}): IbanPass
   const isAlnum = (c: string) => /[A-Za-z0-9]/.test(c)
   const isSep = (c: string) => /[\s-]/.test(c)
 
-  // A hyphen between the two letters and the two digits is a reference
-  // (`tx-1004-a`), not an IBAN printed with a space (`DE 89 3704…`). Do not
-  // walk from that anchor across a later space into the next word. A hyphen
-  // after the check digits (`TR52-004-…`) is still a grouping separator.
-  const runFrom = (s: string, start: number, stopAtWhitespace: boolean): string => {
+  const runFrom = (s: string, start: number): string => {
     let i = start
     let alnum = 0
     let end = start
@@ -130,7 +126,6 @@ export function prepareIbanPass(text: string, opts: MaskIbanOpts = {}): IbanPass
         continue
       }
       if (isSep(s[i])) {
-        if (stopAtWhitespace && /\s/.test(s[i])) break
         let j = i
         while (j < s.length && isSep(s[j])) j++
         if (j < s.length && isAlnum(s[j]) && alnum < 34) {
@@ -152,7 +147,7 @@ export function prepareIbanPass(text: string, opts: MaskIbanOpts = {}): IbanPass
       ANCHOR.lastIndex = cursor
       continue
     }
-    const run = runFrom(text, anchor.index, anchor[0].includes('-'))
+    const run = runFrom(text, anchor.index)
     if (run.length < 15) {
       ANCHOR.lastIndex = anchor.index + 1
       continue
