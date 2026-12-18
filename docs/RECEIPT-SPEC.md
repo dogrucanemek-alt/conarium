@@ -408,6 +408,16 @@ fixed by the format; values are not. No shipped vector carries a non-ASCII
 value today, which `test/spec_jcs_class.mjs` counts rather than asserts,
 because the format permits one tomorrow.
 
+A countersign record is one of those bodies. The digest drops `sig` and,
+when present, `pqSig`. Optional members that stay inside the signed body
+are `edKeyId`, `pqKeyId` and `role`. `pqSig`, when present, is
+`{ alg: "ML-DSA-87", keyId, value }` and the value is 4627 bytes. The
+Ed25519 `sig.value` is 64 bytes. A verifier that drops only `sig` and
+then recomputes the digest will not accept a record that still carries
+`pqSig`. The refusals and the three policies (`legacy`,
+`hybrid-optional`, `hybrid-required`) are in
+[COUNTERSIGN.md](COUNTERSIGN.md).
+
 **What is published now.** [`test-vectors/jcs/`](../test-vectors/jcs/) carries
 the preimages, and `test/spec_jcs_class.mjs` measures all of it on every run:
 

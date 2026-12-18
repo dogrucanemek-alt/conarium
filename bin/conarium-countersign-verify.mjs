@@ -8,7 +8,9 @@
  *
  * Usage:
  *   conarium-countersign-verify <record.json> --pubkey <path>
+ *       [--pubkey-pq <path>] [--policy legacy|hybrid-optional|hybrid-required]
  *       [--inclusion <proof.json>] [--log-url <url>]
+ *   conarium-countersign-verify --pq-capability
  *
  * Exit codes (same class as conarium-verify):
  *   0   signature valid; inclusion valid if a proof or log URL was given
@@ -17,8 +19,8 @@
  *  15   log COULD NOT BE CHECKED (URL unreachable) — not the same as 14
  *  20   schema invalid / file missing
  */
-import { createHash, createPublicKey, verify as cryptoVerify } from 'crypto'
-import { readFileSync, existsSync } from 'fs'
+import { createHash, createPublicKey, generateKeyPairSync, sign as cryptoSign, verify as cryptoVerify } from 'crypto'
+import { readFileSync, existsSync, writeSync } from 'fs'
 
 function canonicalize(obj) {
   return canonValue(obj)
@@ -51,11 +53,47 @@ function canonValue(v) {
   throw new Error(`canonicalize: unsupported type ${typeof v}`)
 }
 
+const ML_DSA_87_SIG_LEN = 4627
+const ROLES = {
+  submit: 'countersign-submit',
+  stamp: 'countersign-stamp',
+  upgrade: 'countersign-upgrade',
+}
+const POLICIES = new Set(['legacy', 'hybrid-optional', 'hybrid-required'])
+
 function countersignDigest(record) {
   const copy = { ...record }
   delete copy.sig
+  delete copy.pqSig
   const digest = createHash('sha256').update(canonicalize(copy)).digest('hex')
   return `sha256:${digest}`
+}
+
+let capabilityCache
+function pqCapability() {
+  if (capabilityCache) return capabilityCache
+  try {
+    const { publicKey, privateKey } = generateKeyPairSync('ml-dsa-87')
+    const message = Buffer.from('conarium-pq-probe-v1')
+    const signature = cryptoSign(null, message, privateKey)
+    if (signature.length !== ML_DSA_87_SIG_LEN || publicKey.asymmetricKeyType !== 'ml-dsa-87') {
+      capabilityCache = 'incapable'
+      return capabilityCache
+    }
+    capabilityCache = cryptoVerify(null, message, publicKey, signature) ? 'capable' : 'incapable'
+  } catch {
+    capabilityCache = 'incapable'
+  }
+  return capabilityCache
+}
+
+function derivePqKeyId(publicKey) {
+  const der = publicKey.export({ type: 'spki', format: 'der' })
+  return createHash('sha256').update(der).digest().subarray(0, 8).toString('hex')
+}
+
+function isPlain(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
 
 function decodeCanonicalBase64(s) {
@@ -95,12 +133,12 @@ function verifyInclusionProof(record, proof) {
 function usage(msg) {
   if (msg) console.error(msg)
   console.error(
-    'Usage: conarium-countersign-verify <record.json> --pubkey <path> [--inclusion <proof.json>] [--log-url <url>]',
+    'Usage: conarium-countersign-verify <record.json> --pubkey <path> [--pubkey-pq <path>] [--policy legacy|hybrid-optional|hybrid-required] [--inclusion <proof.json>] [--log-url <url>]',
   )
 }
 
 function parseArgs(argv) {
-  const out = { target: null, pubkey: null, inclusion: null, logUrl: null }
+  const out = { target: null, pubkey: null, pubkeyPq: null, inclusion: null, logUrl: null, policy: 'legacy', pqCapability: false }
   const args = [...argv]
   while (args.length) {
     const a = args.shift()
@@ -116,6 +154,16 @@ function parseArgs(argv) {
       const p = args.shift()
       if (!p) throw new Error('--log-url requires a URL')
       out.logUrl = p
+    } else if (a === '--pubkey-pq') {
+      const p = args.shift()
+      if (!p) throw new Error('--pubkey-pq requires a path')
+      out.pubkeyPq = p
+    } else if (a === '--policy') {
+      const p = args.shift()
+      if (!p) throw new Error('--policy requires a value')
+      out.policy = p
+    } else if (a === '--pq-capability') {
+      out.pqCapability = true
     } else if (a === '--help' || a === '-h') {
       usage()
       process.exit(0)
@@ -160,8 +208,8 @@ function loadRecord(path) {
     }
   }
   if (!rec || typeof rec !== 'object') return { error: 'record must be an object', code: 20 }
-  if (rec.type !== 'submit' && rec.type !== 'upgrade') {
-    return { error: 'schema: type must be submit or upgrade', code: 20 }
+  if (rec.type !== 'submit' && rec.type !== 'upgrade' && rec.type !== 'stamp') {
+    return { error: 'schema: type must be submit, stamp, or upgrade', code: 20 }
   }
   if (typeof rec.id !== 'string' || !rec.id) return { error: 'schema: missing id', code: 20 }
   if (typeof rec.digest !== 'string' || !/^sha256:[0-9a-fA-F]{64}$/.test(rec.digest)) {
@@ -206,6 +254,118 @@ function loadPubkey(path) {
   return { publicKey, keyId }
 }
 
+function loadPqPubkey(path) {
+  if (!path) return { publicKey: null, keyId: null }
+  if (!existsSync(path)) return { error: `public key not found: ${path}`, code: 13 }
+  let pem
+  try {
+    pem = readFileSync(path, 'utf-8')
+  } catch (err) {
+    return { error: `cannot read public key ${path}: ${err.message}`, code: 13 }
+  }
+  if (/BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY/.test(pem)) {
+    return { error: `refusing a private PEM at ${path}`, code: 13 }
+  }
+  let publicKey
+  try {
+    publicKey = createPublicKey(pem)
+  } catch (err) {
+    return { error: `invalid public PEM ${path}: ${err.message}`, code: 13 }
+  }
+  const type = publicKey.asymmetricKeyType
+  if (type !== 'ml-dsa-87') {
+    return { error: `expected ML-DSA-87 at ${path}, got ${type}`, code: 13 }
+  }
+  const keyId = derivePqKeyId(publicKey)
+  const sidecar = `${path}.keyid`
+  if (existsSync(sidecar)) {
+    const named = readFileSync(sidecar, 'utf-8').trim()
+    if (named !== keyId) {
+      return { error: `keyId sidecar does not match the ML-DSA-87 public key at ${path}`, code: 13 }
+    }
+  }
+  return { publicKey, keyId }
+}
+
+function judgeCountersign(rec, policy, edKey, pqKey) {
+  const ed = { status: 'ok' }
+  const refusals = []
+  if (rec.sig.alg !== 'Ed25519') {
+    ed.status = 'invalid'
+    ed.detail = `expected Ed25519, got ${rec.sig.alg}`
+    refusals.push('wrong-algorithm')
+  } else if (rec.sig.keyId !== edKey.keyId) {
+    ed.status = 'invalid'
+    ed.detail = 'keyId is not the pinned Ed25519 key'
+    refusals.push('ed25519-invalid')
+  } else if (!verifyHash(edKey.publicKey, countersignDigest(rec), rec.sig.value)) {
+    ed.status = 'invalid'
+    refusals.push('ed25519-invalid')
+  }
+  if (typeof rec.edKeyId === 'string' && rec.edKeyId !== rec.sig.keyId) {
+    ed.status = 'invalid'
+    ed.detail = 'edKeyId does not match sig.keyId'
+    if (!refusals.includes('ed25519-invalid')) refusals.push('ed25519-invalid')
+  }
+  const expected = ROLES[rec.type]
+  if (rec.role !== undefined && rec.role !== expected) refusals.push('wrong-role')
+
+  const pq = { status: 'missing' }
+  const hasBody = typeof rec.pqKeyId === 'string' && rec.pqKeyId.length > 0
+  const hasSig = isPlain(rec.pqSig)
+  if (hasSig && !hasBody) {
+    pq.status = 'invalid'
+    pq.detail = 'pqSig present without pqKeyId'
+    refusals.push('pq-orphaned')
+  } else if (hasBody && !hasSig) {
+    pq.status = 'missing'
+    refusals.push('pq-missing')
+  } else if (hasSig) {
+    const sig = rec.pqSig
+    if (sig.alg !== 'ML-DSA-87' || typeof sig.keyId !== 'string' || typeof sig.value !== 'string') {
+      pq.status = 'invalid'
+      pq.detail = `expected ML-DSA-87, got ${sig.alg}`
+      refusals.push('wrong-algorithm')
+    } else if (sig.keyId !== rec.pqKeyId || (pqKey.keyId && sig.keyId !== pqKey.keyId)) {
+      pq.status = 'invalid'
+      refusals.push('pq-key-mismatch')
+    } else if (pqCapability() !== 'capable') {
+      pq.status = 'unsupported-runtime'
+      if (policy !== 'legacy') refusals.push('pq-unsupported-runtime')
+    } else if (!pqKey.publicKey) {
+      pq.status = 'invalid'
+      pq.detail = 'pq key not pinned'
+      if (policy !== 'legacy') refusals.push('pq-invalid')
+    } else if (pqKey.publicKey.asymmetricKeyType !== 'ml-dsa-87') {
+      pq.status = 'invalid'
+      pq.detail = `expected ML-DSA-87, got ${pqKey.publicKey.asymmetricKeyType}`
+      refusals.push('wrong-algorithm')
+    } else if (!verifyHashPq(pqKey.publicKey, countersignDigest(rec), sig.value)) {
+      pq.status = 'invalid'
+      refusals.push('pq-invalid')
+    } else {
+      pq.status = 'ok'
+    }
+  } else if (policy === 'hybrid-required' || pqKey.publicKey) {
+    refusals.push('pq-missing')
+  }
+  return { ok: refusals.length === 0, ed, pq, refusal: refusals[0] }
+}
+
+function verifyHashPq(publicKey, hash, signatureB64) {
+  let signature
+  try {
+    signature = decodeCanonicalBase64(signatureB64)
+  } catch {
+    return false
+  }
+  try {
+    return cryptoVerify(null, Buffer.from(hash, 'utf8'), publicKey, signature)
+  } catch {
+    return false
+  }
+}
+
 function loadInclusion(path) {
   if (!existsSync(path)) return { error: `inclusion file not found: ${path}`, code: 20 }
   try {
@@ -248,6 +408,14 @@ async function main() {
     usage(err.message)
     process.exit(20)
   }
+  if (opts.pqCapability) {
+    writeSync(1, `${pqCapability()}\n`)
+    process.exit(0)
+  }
+  if (!POLICIES.has(opts.policy)) {
+    usage(`unknown policy: ${opts.policy}`)
+    process.exit(20)
+  }
   if (!opts.target) {
     usage('missing record.json')
     process.exit(20)
@@ -259,11 +427,13 @@ async function main() {
 
   const key = loadPubkey(opts.pubkey)
   if (key.error) fail(key.code, key.error)
-  if (rec.sig.keyId !== key.keyId) {
-    fail(13, `signature keyId ${rec.sig.keyId} is not in the provided pubkey set`)
-  }
-  if (!verifyHash(key.publicKey, countersignDigest(rec), rec.sig.value)) {
-    fail(13, 'signature invalid')
+  const pq = loadPqPubkey(opts.pubkeyPq)
+  if (pq.error) fail(pq.code, pq.error)
+  const verdict = judgeCountersign(rec, opts.policy, key, pq)
+  writeSync(1, `ed25519: ${verdict.ed.status}\n`)
+  writeSync(1, `pq: ${verdict.pq.status}\n`)
+  if (!verdict.ok) {
+    fail(13, verdict.ed.status !== 'ok' ? 'signature invalid' : `pq signature ${verdict.pq.status}`)
   }
 
   let proof = null
@@ -283,7 +453,7 @@ async function main() {
     }
   }
 
-  console.log(`ok  countersign ${rec.id} seq ${rec.seq} keyId ${rec.sig.keyId}`)
+  writeSync(1, `ok  countersign ${rec.id} seq ${rec.seq} keyId ${rec.sig.keyId}\n`)
   process.exit(0)
 }
 

@@ -124,12 +124,16 @@ Exit codes (same class as `conarium-verify`):
 ## Two hashes, on purpose
 
 The countersign signature is over RFC 8785 JCS of the record with `sig`
-removed (`src/receipt.ts` `canonicalize`). The log chain hash is
-`computeEntryHash` from `src/audit-hash.ts` (`JSON.stringify` of
-insertion order, `hash`/`sig`/`anchor` excluded). They are the two
-hashers this repository already has. A third one was not added.
-Independent re-hash of a chain row must use `JSON.stringify`, not JCS.
-See LIMITATIONS.md — "Audit sink hash is not JCS".
+and `pqSig` removed (`src/receipt.ts` `canonicalize`). `edKeyId`,
+`pqKeyId` and `role` stay in that body, so both signatures cover them.
+The log chain hash for an anchor row is `computeAnchorEntryHash` in
+`src/audit-hash.ts`: the same `JSON.stringify` of insertion order as
+`computeEntryHash`, and it also drops `pqSig`. `computeEntryHash`
+itself is unchanged and is still what an audit row uses. A classic
+anchor row has no `pqSig`, so deleting that absent field does not
+change its chain hash. Independent re-hash of a chain row must use
+`JSON.stringify`, not JCS. See LIMITATIONS.md — "Audit sink hash is
+not JCS".
 
 The customer digest lives in `digest`. The field `hash` on a stored
 row is the entry hash, the same name audit uses; it stays that way
@@ -141,3 +145,104 @@ Public JSON does not reuse either name loosely: the submitted value is
 customer digest as `hash` while the inclusion proof beside it used the
 same word for the entry hash — one word, two values, in a document
 whose only job is to be unambiguous to a reader who does not trust us.
+
+## Optional ML-DSA-87 signature
+
+A record may carry a second signature beside Ed25519. It is absent
+unless the service was started with `CONARIUM_ANCHOR_PQ_SIGNING_KEY`
+pointing at an ML-DSA-87 private PEM. `CONARIUM_ANCHOR_PQ_KEY_ID`, if
+set, must equal the id derived from that public key or the process
+refuses the key. If the variable is set and this runtime cannot sign
+and verify ML-DSA-87, the process exits 2 before it listens. If the
+variable is unset, records are the Ed25519 records they were before.
+
+| Member | Where | Meaning |
+|---|---|---|
+| `edKeyId` | signed body | The Ed25519 key id already published at `/anchor/key.pem.keyid`. |
+| `pqKeyId` | signed body | First 8 bytes of SHA-256 of the ML-DSA-87 SPKI DER, lowercase hex, 16 characters. |
+| `role` | signed body | `countersign-submit`, `countersign-stamp`, or `countersign-upgrade`, matching `type`. |
+| `pqSig` | outside the signed body | `{ alg: "ML-DSA-87", keyId, value }`. `value` is standard base64 of 4627 bytes. |
+
+`sig.value` stays the Ed25519 signature, 64 bytes. Both signatures are
+over one digest: JCS of the record with `sig` and `pqSig` removed.
+Neither signature covers the other's signature bytes.
+
+That is a different choice from binding the classic signature bytes
+into the post-quantum signature. Binding those bytes means a break of
+Ed25519 cannot be papered over by keeping the PQ signature and swapping
+the classic one: the PQ signature would no longer match. Signing one
+shared body means each signature stands on the same statement. A break
+of one algorithm does not let an attacker rewrite the body while the
+other signature still verifies, because the body is what both of them
+cover. It does let an attacker who can forge one algorithm produce a
+second signature over a body the surviving algorithm already accepted,
+if a verifier is willing to ignore the broken one. The policy below is
+what decides whether a missing or unchecked PQ signature is tolerated.
+The key id only selects a key. Trust is the pinned public key, the
+whole SPKI, not the id and not a sidecar file by itself.
+
+The public half is served at `GET /anchor/key-pq.pem` and the id at
+`GET /anchor/key-pq.pem.keyid`. `GET /anchor` lists `pqKeyId`,
+`pqPublicKey` and `pqKeyIdSidecar` when a PQ key is configured. The
+HTML record page shows `ML-DSA-87` and that key id on a hybrid row.
+A private PEM is not served.
+
+### Policy
+
+The caller names the policy. A record cannot lower it.
+
+| Policy | Ed25519 | PQ signature |
+|---|---|---|
+| `legacy` | required, today's check | reported, and a present signature that cannot be checked does not by itself fail the record |
+| `hybrid-optional` | required | if `pqSig` is present it is checked; a broken or unchecked one is a refusal; a classic record with no PQ material and no pinned PQ key passes |
+| `hybrid-required` | required | no `pqSig` is a refusal |
+
+These are refused under every policy: a body that names `pqKeyId` and
+has no `pqSig`; a `pqSig` whose `keyId` is not the body's `pqKeyId`; a
+`pqSig` with no `pqKeyId`; a `pqSig` that does not verify; an algorithm
+other than `Ed25519` or `ML-DSA-87` by name; a `role` that does not
+match `type`. Pinning a PQ public key means the record must carry a
+`pqSig` that verifies under that key, including under `legacy`.
+`stamp` is a record type the verifiers accept, with `submit` and
+`upgrade`.
+
+`verifyAnchorRecord` stays the Ed25519 boolean. It does not require
+`pqSig`. The structured result is `verifyCountersignRecord`.
+
+Each signature is reported as `ok`, `missing`, `invalid`, or
+`unsupported-runtime`. The CLIs print those two lines before the
+existing `ok` line:
+
+```
+node bin/conarium-countersign-verify.mjs record.json --pubkey key.pem --pubkey-pq key-pq.pem --policy hybrid-optional
+node bin/conarium-countersign-verify.mjs --pq-capability
+```
+
+`--pq-capability` prints `capable` or `incapable` and exits 0. The
+default policy is `legacy`, so a classic record checked the old way
+still exits 0. An unknown policy exits 20. A policy or signature
+refusal exits 13.
+
+`verifiers/go` stays `go 1.22` and takes no dependency. The ML-DSA-87
+check is built only with Go 1.27 or newer (`//go:build go1.27`,
+`crypto/mldsa`). An older build still verifies Ed25519 over the new
+body, reports a present PQ signature as `unsupported-runtime`, and
+refuses that record under `hybrid-optional` and `hybrid-required`.
+`verify --pq-capability` prints which build it is. Receipt verification
+is unchanged.
+
+### Rollout and rollback
+
+Ship the verifiers before any service starts writing hybrid records.
+An older verifier drops only `sig`. A full hybrid record then fails its
+Ed25519 check, because `pqSig` is still inside the digest. A record
+with `pqSig` removed can still pass that older Ed25519 check: the body
+that names `pqKeyId` was what the classic signature covered. The new
+verifier is what refuses the removed signature.
+
+An older service cannot read a log that already holds hybrid records.
+`computeEntryHash` does not remove `pqSig`, so `validateAnchorLog` on
+that build fails and the service answers 503. Rolling back the process
+does not roll back a log that has a hybrid line in it. Keep the new
+build for as long as that log must be served. A service with no PQ key
+configured still writes classic records and still reads a classic log.

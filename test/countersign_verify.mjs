@@ -12,6 +12,7 @@ import assert from 'node:assert'
 import request from 'supertest'
 import { createPrivateKey } from 'node:crypto'
 import { createAnchorService } from '../dist/anchor-service.js'
+import { buildHybridVectors } from './countersign_hybrid_vectors.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const BIN = join(ROOT, 'bin', 'conarium-countersign-verify.mjs')
@@ -81,5 +82,29 @@ writeFileSync(inclPath, JSON.stringify(created.body.inclusion) + '\n')
 const withIncl = run([recPath, '--pubkey', pubPath, '--inclusion', inclPath])
 assert.equal(withIncl.code, 0, `inclusion expected 0, got ${withIncl.code}: ${withIncl.stderr}`)
 
+function statuses(stdout) {
+  const ed = stdout.match(/^ed25519: (\S+)/m)
+  const pq = stdout.match(/^pq: (\S+)/m)
+  return { ed: ed?.[1], pq: pq?.[1] }
+}
+
+const cap = run(['--pq-capability'])
+assert.equal(cap.code, 0, cap.stderr)
+const capability = cap.stdout.trim()
+assert.ok(capability === 'capable' || capability === 'incapable', capability)
+
+const vectors = await buildHybridVectors()
+for (const c of vectors.cases) {
+  const args = [c.file, '--pubkey', vectors.edPub, '--policy', c.policy]
+  if (c.pinPq) args.push('--pubkey-pq', vectors.pqPub)
+  const got = run(args)
+  const want = c.expect[capability]
+  const seen = statuses(got.stdout)
+  assert.equal(got.code, want.exitCode, `${c.name}: exit ${got.code} ${got.stderr}`)
+  assert.equal(seen.ed, want.ed, `${c.name}: ed25519 ${seen.ed} stdout=${got.stdout}`)
+  assert.equal(seen.pq, want.pq, `${c.name}: pq ${seen.pq} stdout=${got.stdout}`)
+}
+
 console.log('PASS  ::  conarium-countersign-verify exit codes 0 / 13 / 15 / 20')
+console.log(`PASS  ::  hybrid countersign vectors (${capability})`)
 process.exit(0)
