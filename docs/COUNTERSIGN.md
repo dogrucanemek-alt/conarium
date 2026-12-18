@@ -154,9 +154,10 @@ A record may carry a second signature beside Ed25519. It is absent
 unless the service was started with `CONARIUM_ANCHOR_PQ_SIGNING_KEY`
 pointing at an ML-DSA-87 private PEM. `CONARIUM_ANCHOR_PQ_KEY_ID`, if
 set to a non-empty value, must equal the id derived from that public key
-or the process refuses the key; an empty value is ignored. If the variable is set and this runtime cannot sign
-and verify ML-DSA-87, the process exits 2 before it listens. If the
-variable is unset, records are the Ed25519 records they were before.
+or the process refuses the key; an empty value is ignored. If
+`CONARIUM_ANCHOR_PQ_SIGNING_KEY` is set and this runtime cannot sign and
+verify ML-DSA-87, the process exits 2 before it listens. If it is unset,
+records are the Ed25519 records they were before.
 
 | Member | Where | Meaning |
 |---|---|---|
