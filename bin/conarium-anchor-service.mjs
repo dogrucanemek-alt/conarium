@@ -12,6 +12,10 @@
  *   CONARIUM_ANCHOR_BASE_URL     required — public origin used to build verify URLs
  *   CONARIUM_ANCHOR_SIGNING_KEY  required — Ed25519 private PEM path
  *   CONARIUM_ANCHOR_KEY_ID       optional — else read <pem>.keyid
+ *   CONARIUM_ANCHOR_PQ_SIGNING_KEY  optional — ML-DSA-87 private PEM. Unset: classic records.
+ *                                 Set, and this Node cannot sign and verify ML-DSA-87: exit 2
+ *                                 before listen. CONARIUM_ANCHOR_PQ_KEY_ID, if set, must equal
+ *                                 the id derived from that public key.
  *   CONARIUM_ANCHOR_STORE        default ./anchor-store.jsonl
  *   CONARIUM_ANCHOR_PORT         default 8797
  *   CONARIUM_ANCHOR_HOST         default 127.0.0.1 (put a TLS proxy in front)
@@ -24,7 +28,14 @@
  */
 import { existsSync, statSync } from 'fs'
 import { createAnchorService, loadTokensFile, readTokensSnapshot } from '../dist/anchor-service.js'
-import { loadAnchorSigningKey } from '../dist/keys.js'
+import { loadAnchorPqSigningKey, loadAnchorSigningKey, pqRuntimeReady, setPqProbeFaultForTests } from '../dist/keys.js'
+
+// Test seam only. The probe itself does not read the environment. A fault can
+// only make the probe fail, so a configured PQ key then refuses to start.
+const probeFault = process.env.CONARIUM_PQ_PROBE_FAULT
+if (probeFault === 'sign' || probeFault === 'verify' || probeFault === 'both') {
+  setPqProbeFaultForTests(probeFault)
+}
 
 function need(name) {
   const v = process.env[name]
@@ -81,20 +92,48 @@ try {
   process.exit(2)
 }
 
+let pqSigningKey
+const pqKeyPath = process.env.CONARIUM_ANCHOR_PQ_SIGNING_KEY
+if (pqKeyPath) {
+  if (!existsSync(pqKeyPath)) {
+    console.error(`PQ signing key file not found: ${pqKeyPath}`)
+    process.exit(2)
+  }
+  try {
+    pqSigningKey = loadAnchorPqSigningKey()
+    if (!pqRuntimeReady()) {
+      console.error('createAnchorService: ML-DSA-87 runtime unsupported')
+      process.exit(2)
+    }
+  } catch (err) {
+    console.error(err.message)
+    process.exit(2)
+  }
+}
+
 const storePath = process.env.CONARIUM_ANCHOR_STORE ?? './anchor-store.jsonl'
 const port = Number(process.env.CONARIUM_ANCHOR_PORT ?? 8797)
 const host = process.env.CONARIUM_ANCHOR_HOST ?? '127.0.0.1'
 const submitsPerMinute = Number(process.env.CONARIUM_ANCHOR_RATE ?? 60)
 const upgradeMinutes = Number(process.env.CONARIUM_ANCHOR_UPGRADE_MINUTES ?? 60)
 
-const { app, runUpgrade, runStamp } = createAnchorService({
-  storePath,
-  tokens,
-  getTokens: currentTokens,
-  publicBaseUrl: baseUrl,
-  submitsPerMinute,
-  signingKey,
-})
+let app
+let runUpgrade
+let runStamp
+try {
+  ;({ app, runUpgrade, runStamp } = createAnchorService({
+    storePath,
+    tokens,
+    getTokens: currentTokens,
+    publicBaseUrl: baseUrl,
+    submitsPerMinute,
+    signingKey,
+    ...(pqSigningKey ? { pqSigningKey } : {}),
+  }))
+} catch (err) {
+  console.error(err.message)
+  process.exit(2)
+}
 
 app.listen(port, host, () => {
   console.log(`conarium-anchor listening on http://${host}:${port}`)

@@ -35,6 +35,9 @@ type options struct {
 	pubkeys        []string
 	countersign    bool
 	inclusion      string
+	pubkeyPq       string
+	policy         string
+	pqCapability   bool
 	expectSeqFrom  *int
 	expectCount    *int
 	expectLastHash string
@@ -45,7 +48,8 @@ type options struct {
 
 func printUsage() {
 	fmt.Fprintln(os.Stderr, "Usage: verify <file|dir> --pubkey <path> [--pubkey <path2> ...] [--expect-seq-from N] [--expect-count N] [--expect-last-hash sha256:…] [--strict] [--json]")
-	fmt.Fprintln(os.Stderr, "       verify --countersign <record.json> --pubkey <path> [--inclusion <proof.json>]")
+	fmt.Fprintln(os.Stderr, "       verify --countersign <record.json> --pubkey <path> [--pubkey-pq <path>] [--policy legacy|hybrid-optional|hybrid-required] [--inclusion <proof.json>]")
+	fmt.Fprintln(os.Stderr, "       verify --pq-capability")
 }
 
 func main() {
@@ -59,6 +63,10 @@ func main() {
 		printUsage()
 		return
 	}
+	if opts.pqCapability {
+		fmt.Println(pqVerifierCapability())
+		return
+	}
 	if opts.countersign {
 		os.Exit(runCountersign(opts))
 	}
@@ -66,7 +74,7 @@ func main() {
 }
 
 func parseArgs(argv []string) (options, error) {
-	var o options
+	o := options{policy: "legacy"}
 	for i := 0; i < len(argv); i++ {
 		a := argv[i]
 		need := func() (string, error) {
@@ -85,6 +93,20 @@ func parseArgs(argv []string) (options, error) {
 			o.pubkeys = append(o.pubkeys, p)
 		case "--countersign":
 			o.countersign = true
+		case "--pubkey-pq":
+			p, err := need()
+			if err != nil {
+				return o, err
+			}
+			o.pubkeyPq = p
+		case "--policy":
+			p, err := need()
+			if err != nil {
+				return o, err
+			}
+			o.policy = p
+		case "--pq-capability":
+			o.pqCapability = true
 		case "--inclusion":
 			p, err := need()
 			if err != nil {
@@ -136,7 +158,7 @@ func parseArgs(argv []string) (options, error) {
 			o.target = a
 		}
 	}
-	if o.help {
+	if o.help || o.pqCapability {
 		return o, nil
 	}
 	if o.target == "" {
@@ -447,6 +469,15 @@ func asString(v any) (string, bool) {
 	return s, ok
 }
 
+func hasRefusal(refusals []string, name string) bool {
+	for _, r := range refusals {
+		if r == name {
+			return true
+		}
+	}
+	return false
+}
+
 func asMap(v any) (map[string]any, bool) {
 	m, ok := v.(map[string]any)
 	return m, ok
@@ -751,6 +782,7 @@ func runReceipts(opts options) int {
 func countersignDigest(record map[string]any) (string, error) {
 	copy := cloneMap(record)
 	delete(copy, "sig")
+	delete(copy, "pqSig")
 	canon, err := canonicalize(copy)
 	if err != nil {
 		return "", err
@@ -787,6 +819,143 @@ func verifyInclusion(record map[string]any, proof map[string]any) bool {
 	return last != nil && head != nil && last["hash"] == head["hash"] && fmt.Sprint(last["seq"]) == fmt.Sprint(head["seq"])
 }
 
+type pqPin struct {
+	pem   string
+	keyID string
+}
+
+func derivePqKeyID(der []byte) string {
+	sum := sha256.Sum256(der)
+	return fmt.Sprintf("%x", sum[:8])
+}
+
+func loadPqPin(path string) (pqPin, int, string) {
+	if path == "" {
+		return pqPin{}, 0, ""
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return pqPin{}, 13, fmt.Sprintf("public key not found: %s", path)
+	}
+	if strings.Contains(string(raw), "PRIVATE KEY") {
+		return pqPin{}, 13, fmt.Sprintf("refusing a private PEM at %s", path)
+	}
+	block, _ := pem.Decode(raw)
+	if block == nil {
+		return pqPin{}, 13, fmt.Sprintf("invalid public PEM %s", path)
+	}
+	keyID := derivePqKeyID(block.Bytes)
+	sidecar := path + ".keyid"
+	if named, err := os.ReadFile(sidecar); err == nil {
+		id := strings.TrimSpace(string(named))
+		if id == "" {
+			return pqPin{}, 13, fmt.Sprintf("empty keyId sidecar: %s", sidecar)
+		}
+		if id != keyID {
+			return pqPin{}, 13, fmt.Sprintf("keyId sidecar does not match the ML-DSA-87 public key at %s", path)
+		}
+	}
+	return pqPin{pem: string(raw), keyID: keyID}, 0, ""
+}
+
+func countersignRole(typ string) string {
+	switch typ {
+	case "submit":
+		return "countersign-submit"
+	case "stamp":
+		return "countersign-stamp"
+	case "upgrade":
+		return "countersign-upgrade"
+	default:
+		return ""
+	}
+}
+
+func judgeCountersign(rec map[string]any, typ, policy string, keys map[string]ed25519.PublicKey, pin pqPin, digest, capability string) (string, string, []string) {
+	edStatus := "ok"
+	pqStatus := "missing"
+	var refusals []string
+
+	sig, _ := asMap(rec["sig"])
+	keyID, _ := asString(sig["keyId"])
+	value, _ := asString(sig["value"])
+	pk, found := keys[keyID]
+	sigBuf, decErr := decodeCanonicalBase64(value)
+	verified := found && decErr == nil && ed25519.Verify(pk, []byte(digest), sigBuf)
+	if !verified {
+		edStatus = "invalid"
+		refusals = append(refusals, "ed25519-invalid")
+	}
+	bodyID, bodyOK := asString(rec["pqKeyId"])
+	hasBody := bodyOK && bodyID != ""
+	pqSig, hasSig := asMap(rec["pqSig"])
+	hybrid := hasBody || hasSig
+	if edNamed, edOK := asString(rec["edKeyId"]); hybrid && (!edOK || edNamed == "") {
+		edStatus = "invalid"
+		if !hasRefusal(refusals, "ed25519-invalid") {
+			refusals = append(refusals, "ed25519-invalid")
+		}
+	} else if named, ok := asString(rec["edKeyId"]); ok && named != keyID {
+		edStatus = "invalid"
+		if !hasRefusal(refusals, "ed25519-invalid") {
+			refusals = append(refusals, "ed25519-invalid")
+		}
+	}
+	role, roleOK := asString(rec["role"])
+	expectedRole := countersignRole(typ)
+	if hybrid {
+		if !roleOK || role != expectedRole {
+			refusals = append(refusals, "wrong-role")
+		}
+	} else if roleOK && role != expectedRole {
+		refusals = append(refusals, "wrong-role")
+	}
+
+	if hasSig && !hasBody {
+		pqStatus = "invalid"
+		refusals = append(refusals, "pq-orphaned")
+	} else if hasBody && !hasSig {
+		pqStatus = "missing"
+		refusals = append(refusals, "pq-missing")
+	} else if hasSig {
+		alg, _ := asString(pqSig["alg"])
+		sigKey, sigKeyOK := asString(pqSig["keyId"])
+		val, valOK := asString(pqSig["value"])
+		if alg != "ML-DSA-87" || !sigKeyOK || !valOK {
+			pqStatus = "invalid"
+			refusals = append(refusals, "wrong-algorithm")
+		} else if sigKey != bodyID || (pin.keyID != "" && sigKey != pin.keyID) {
+			pqStatus = "invalid"
+			refusals = append(refusals, "pq-key-mismatch")
+		} else if capability != "capable" {
+			pqStatus = "unsupported-runtime"
+			if policy != "legacy" {
+				refusals = append(refusals, "pq-unsupported-runtime")
+			}
+		} else if pin.keyID == "" {
+			pqStatus = "invalid"
+			if policy != "legacy" {
+				refusals = append(refusals, "pq-invalid")
+			}
+		} else {
+			buf, err := decodeCanonicalBase64(val)
+			status := "invalid"
+			if err == nil {
+				status, _ = verifyMLDSA87(pin.pem, []byte(digest), buf)
+			}
+			pqStatus = status
+			if status == "unsupported-runtime" && policy != "legacy" {
+				refusals = append(refusals, "pq-unsupported-runtime")
+			} else if status != "ok" {
+				refusals = append(refusals, "pq-invalid")
+			}
+		}
+	} else if policy == "hybrid-required" || pin.keyID != "" {
+		refusals = append(refusals, "pq-missing")
+	}
+	return edStatus, pqStatus, refusals
+}
+
 func runCountersign(opts options) int {
 	raw, err := os.ReadFile(opts.target)
 	if err != nil {
@@ -806,8 +975,8 @@ func runCountersign(opts options) int {
 		return fail(20, "record must be an object", false, nil)
 	}
 	typ, _ := asString(rec["type"])
-	if typ != "submit" && typ != "upgrade" {
-		return fail(20, "schema: type must be submit or upgrade", false, nil)
+	if typ != "submit" && typ != "stamp" && typ != "upgrade" {
+		return fail(20, "schema: type must be submit, stamp, or upgrade", false, nil)
 	}
 	if id, ok := asString(rec["id"]); !ok || id == "" {
 		return fail(20, "schema: missing id", false, nil)
@@ -840,26 +1009,38 @@ func runCountersign(opts options) int {
 	if _, ok := asString(sig["value"]); !ok {
 		return fail(20, "schema: sig must be { alg: Ed25519, keyId, value }", false, nil)
 	}
+	policy := opts.policy
+	if policy == "" {
+		policy = "legacy"
+	}
+	if policy != "legacy" && policy != "hybrid-optional" && policy != "hybrid-required" {
+		return fail(20, "unknown policy: "+policy, false, nil)
+	}
 	keys, code, msg := loadPubkeys(opts.pubkeys)
 	if code != 0 {
 		return fail(code, msg, false, nil)
 	}
-	keyID, _ := asString(sig["keyId"])
-	pk, ok := keys[keyID]
-	if !ok {
-		return fail(13, fmt.Sprintf("signature keyId %s is not in the provided pubkey set", keyID), false, nil)
+	pin, code, msg := loadPqPin(opts.pubkeyPq)
+	if code != 0 {
+		return fail(code, msg, false, nil)
 	}
 	digest, err := countersignDigest(rec)
 	if err != nil {
 		return fail(20, err.Error(), false, nil)
 	}
-	sigBuf, err := decodeCanonicalBase64(sig["value"].(string))
-	if err != nil {
-		return fail(13, "signature invalid", false, nil)
+	edStatus, pqStatus, refusals := judgeCountersign(rec, typ, policy, keys, pin, digest, pqVerifierCapability())
+	fmt.Printf("ed25519: %s\n", edStatus)
+	fmt.Printf("pq: %s\n", pqStatus)
+	if len(refusals) > 0 {
+		reason := "signature invalid"
+		if refusals[0] == "wrong-role" {
+			reason = "wrong role"
+		} else if edStatus == "ok" {
+			reason = "pq signature " + pqStatus
+		}
+		return fail(13, reason, false, nil)
 	}
-	if !ed25519.Verify(pk, []byte(digest), sigBuf) {
-		return fail(13, "signature invalid", false, nil)
-	}
+	keyID, _ := asString(sig["keyId"])
 	if opts.inclusion != "" {
 		incRaw, err := os.ReadFile(opts.inclusion)
 		if err != nil {

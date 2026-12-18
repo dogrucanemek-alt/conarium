@@ -27,9 +27,16 @@ import { createHash, createPublicKey, randomBytes, timingSafeEqual } from 'crypt
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'fs'
 import { dirname } from 'path'
 import { hashPrefixToBuffer } from './anchor.js'
-import { computeEntryHash, GENESIS_HASH } from './audit-hash.js'
-import { isServablePublicPem, signAnchorRecord, type CountersignSig } from './anchor-sign.js'
-import type { SigningKey } from './keys.js'
+import { computeAnchorEntryHash, GENESIS_HASH } from './audit-hash.js'
+import {
+  bindHybridAnchorBody,
+  isServablePublicPem,
+  signAnchorRecord,
+  type CountersignRole,
+  type CountersignSig,
+  type PqCountersignSig,
+} from './anchor-sign.js'
+import { pqRuntimeReady, type SigningKey } from './keys.js'
 import { stampHash, upgradeProof } from './ots/client.js'
 
 export type AnchorRecordType = 'submit' | 'upgrade' | 'stamp'
@@ -39,7 +46,7 @@ export interface AnchorRecord {
   id: string
   /** Customer-submitted digest (`sha256:…`). Public views expose this as `digest`. */
   digest: string
-  /** Entry hash — same rule as audit-hash.ts (`hash`/`sig`/`anchor` excluded). */
+  /** Entry hash — `computeAnchorEntryHash` (`hash`/`sig`/`pqSig`/`anchor` excluded). */
   hash: string
   owner: string
   log: 'opentimestamps'
@@ -54,7 +61,13 @@ export interface AnchorRecord {
   upgradesSeq?: number
   /** Set on `type: 'stamp'` — the log seq whose entry hash was sent to calendars. */
   stampedSeq?: number
+  /** Present on a hybrid row. The Ed25519 key id this signature was made under. */
+  edKeyId?: string
+  /** Present on a hybrid row. Derived from the ML-DSA-87 public key. Covered by the entry hash. */
+  pqKeyId?: string
+  role?: CountersignRole
   sig: CountersignSig
+  pqSig?: PqCountersignSig
 }
 
 export interface AnchorServiceOptions {
@@ -68,8 +81,16 @@ export interface AnchorServiceOptions {
   publicBaseUrl: string
   /** Required. A countersign service that can start without a key is not one. */
   signingKey: SigningKey
+  /**
+   * Optional ML-DSA-87 key (`CONARIUM_ANCHOR_PQ_SIGNING_KEY` at the process
+   * boundary). When set, the runtime probe must succeed or this constructor
+   * throws. When omitted, records stay classic.
+   */
+  pqSigningKey?: SigningKey
   /** Override the derived public PEM (tests). Still refused if it looks private. */
   publicPem?: string
+  /** Override the derived ML-DSA-87 public PEM (tests). */
+  pqPublicPem?: string
   submitsPerMinute?: number
   /** Injected in tests so the suite never touches a calendar server. */
   stamp?: (digest: Buffer) => Promise<string>
@@ -121,7 +142,7 @@ export function validateAnchorLog(rows: AnchorRecord[]): void {
     if (!row.hash) {
       throw new Error('anchor log corrupt: missing entry hash')
     }
-    const expected = computeEntryHash(row as unknown as Record<string, unknown>)
+    const expected = computeAnchorEntryHash(row as unknown as Record<string, unknown>)
     if (row.hash !== expected) {
       throw new Error('anchor log corrupt: entry hash mismatch')
     }
@@ -205,12 +226,17 @@ function nextLink(rows: AnchorRecord[]): { seq: number; prevHash: string } {
   return { seq: last.seq + 1, prevHash: last.hash }
 }
 
-function sealRecord(unsigned: Omit<AnchorRecord, 'hash' | 'sig'>, key: SigningKey): AnchorRecord {
+function sealRecord(
+  unsigned: Omit<AnchorRecord, 'hash' | 'sig' | 'pqSig'>,
+  key: SigningKey,
+  pqKey?: SigningKey,
+): AnchorRecord {
+  const bound = pqKey ? bindHybridAnchorBody(unsigned, key, pqKey) : unsigned
   const hashed = {
-    ...unsigned,
-    hash: computeEntryHash(unsigned as unknown as Record<string, unknown>),
+    ...bound,
+    hash: computeAnchorEntryHash(bound as unknown as Record<string, unknown>),
   }
-  return signAnchorRecord(hashed, key)
+  return signAnchorRecord(hashed, key, pqKey)
 }
 
 function findSubmit(rows: AnchorRecord[], id: string): AnchorRecord | undefined {
@@ -282,6 +308,15 @@ export function createAnchorService(opts: AnchorServiceOptions) {
       'createAnchorService: signingKey is required — a countersign service without a key is not one',
     )
   }
+  if (opts.pqSigningKey) {
+    const got = opts.pqSigningKey.privateKey.asymmetricKeyType as string | undefined
+    if (got !== 'ml-dsa-87') {
+      throw new Error(`createAnchorService: expected ML-DSA-87, got ${got ?? 'unknown'}`)
+    }
+    if (!pqRuntimeReady()) {
+      throw new Error('createAnchorService: ML-DSA-87 runtime unsupported')
+    }
+  }
   const stamp = opts.stamp ?? defaultStamp
   const upgrade = opts.upgrade ?? defaultUpgrade
   const perMinute = opts.submitsPerMinute ?? 60
@@ -289,6 +324,10 @@ export function createAnchorService(opts: AnchorServiceOptions) {
   const publicPem =
     opts.publicPem ??
     createPublicKey(opts.signingKey.privateKey).export({ type: 'spki', format: 'pem' }).toString()
+  const pqPublicPem = opts.pqSigningKey
+    ? (opts.pqPublicPem ??
+      createPublicKey(opts.pqSigningKey.privateKey).export({ type: 'spki', format: 'pem' }).toString())
+    : undefined
 
   mkdirSync(dirname(opts.storePath), { recursive: true })
 
@@ -369,6 +408,13 @@ export function createAnchorService(opts: AnchorServiceOptions) {
         'It is not a claim that the countersigner is honest — only that this log cannot be quietly rearranged afterwards.',
         'If the signing key leaks, every signature under this keyId is worthless and there is no recall.',
       ],
+      ...(opts.pqSigningKey
+        ? {
+            pqKeyId: opts.pqSigningKey.keyId,
+            pqPublicKey: `${base}/anchor/key-pq.pem`,
+            pqKeyIdSidecar: `${base}/anchor/key-pq.pem.keyid`,
+          }
+        : {}),
     }
     res.setHeader('Vary', 'Accept')
     if (req.accepts(['json', 'html']) === 'html') {
@@ -390,6 +436,21 @@ export function createAnchorService(opts: AnchorServiceOptions) {
   app.get('/anchor/key.pem.keyid', (_req, res) => {
     res.type('text/plain').send(opts.signingKey.keyId + '\n')
   })
+
+  if (pqPublicPem !== undefined && opts.pqSigningKey) {
+    const pqPem = pqPublicPem
+    const pqKeyId = opts.pqSigningKey.keyId
+    app.get('/anchor/key-pq.pem', (_req, res) => {
+      if (!isServablePublicPem(pqPem)) {
+        res.status(403).type('text/plain').send('refusing to serve a private key')
+        return
+      }
+      res.type('application/x-pem-file').send(pqPem)
+    })
+    app.get('/anchor/key-pq.pem.keyid', (_req, res) => {
+      res.type('text/plain').send(pqKeyId + '\n')
+    })
+  }
 
   app.get('/anchor/log/head', (_req, res) => {
     const rows = live(res)
@@ -457,6 +518,7 @@ export function createAnchorService(opts: AnchorServiceOptions) {
         prevHash: link.prevHash,
       },
       opts.signingKey,
+      opts.pqSigningKey,
     )
     appendFileSync(opts.storePath, JSON.stringify(record) + '\n')
     res.status(201).json({ ...publicView(record, base, [...rows, record]), countersign: record })
@@ -548,6 +610,7 @@ export function createAnchorService(opts: AnchorServiceOptions) {
           stampedSeq: head.seq,
         },
         opts.signingKey,
+        opts.pqSigningKey,
       )
       appendFileSync(opts.storePath, JSON.stringify(next) + '\n')
       return { attempted: 1, stamped: 1 }
@@ -576,7 +639,7 @@ export function createAnchorService(opts: AnchorServiceOptions) {
         const out = await upgrade(row.ots)
         if (out.upgraded) {
           const link = nextLink(rows)
-          const unsigned: Omit<AnchorRecord, 'hash' | 'sig'> = {
+          const unsigned: Omit<AnchorRecord, 'hash' | 'sig' | 'pqSig'> = {
             type: 'upgrade',
             id: randomBytes(9).toString('base64url'),
             digest: row.digest,
@@ -591,7 +654,7 @@ export function createAnchorService(opts: AnchorServiceOptions) {
             upgradesSeq: row.seq,
           }
           if (typeof out.block === 'number') unsigned.bitcoinBlock = out.block
-          const next = sealRecord(unsigned, opts.signingKey)
+          const next = sealRecord(unsigned, opts.signingKey, opts.pqSigningKey)
           appendFileSync(opts.storePath, JSON.stringify(next) + '\n')
           rows.push(next)
           upgraded += 1
@@ -626,7 +689,11 @@ function publicView(r: AnchorRecord, base: string, rows?: AnchorRecord[], target
     ...(r.bitcoinBlock !== undefined ? { bitcoinBlock: r.bitcoinBlock } : {}),
     submittedAt: r.submittedAt,
     ...(r.upgradedAt ? { upgradedAt: r.upgradedAt } : {}),
+    ...(r.edKeyId ? { edKeyId: r.edKeyId } : {}),
+    ...(r.pqKeyId ? { pqKeyId: r.pqKeyId } : {}),
+    ...(r.role ? { role: r.role } : {}),
     sig: r.sig,
+    ...(r.pqSig ? { pqSig: r.pqSig } : {}),
     ...(inclusion ? { inclusion } : {}),
     verify: `${base}/anchor/${r.id}/ots`,
     claim:
@@ -648,6 +715,8 @@ function indexPage(i: {
   claim: string
   limits: string[]
   submit: { method: string; path: string; auth: string; body: { hash: string } }
+  pqKeyId?: string
+  pqPublicKey?: string
 }): string {
   return `<!doctype html><meta charset="utf-8"><title>Conarium countersigning</title>
 <body style="font:15px/1.6 system-ui,sans-serif;max-width:44rem;margin:3rem auto;padding:0 1rem">
@@ -656,6 +725,8 @@ function indexPage(i: {
 <table style="border-collapse:collapse">
 <tr><td style="padding:.3rem 1rem .3rem 0;opacity:.7">key id</td><td><code>${esc(i.keyId)}</code></td></tr>
 <tr><td style="padding:.3rem 1rem .3rem 0;opacity:.7">public key</td><td><a href="${esc(i.publicKey)}"><code>${esc(i.publicKey)}</code></a></td></tr>
+${i.pqKeyId && i.pqPublicKey ? `<tr><td style="padding:.3rem 1rem .3rem 0;opacity:.7">pq key id</td><td><code>${esc(i.pqKeyId)}</code></td></tr>
+<tr><td style="padding:.3rem 1rem .3rem 0;opacity:.7">pq public key</td><td><a href="${esc(i.pqPublicKey)}"><code>${esc(i.pqPublicKey)}</code></a></td></tr>` : ''}
 <tr><td style="padding:.3rem 1rem .3rem 0;opacity:.7">log head</td><td><a href="${esc(i.logHead)}"><code>${esc(i.logHead)}</code></a></td></tr>
 </table>
 <h2 style="font-size:1rem;margin-top:2rem">Submit a chain head</h2>
@@ -687,6 +758,7 @@ function humanPage(r: AnchorRecord, base: string, rows?: AnchorRecord[], target?
 ${r.bitcoinBlock !== undefined ? `<tr><td style="padding:.3rem 1rem .3rem 0;opacity:.7">bitcoin block</td><td><code>${r.bitcoinBlock}</code></td></tr>` : ''}
 <tr><td style="padding:.3rem 1rem .3rem 0;opacity:.7">submitted</td><td><code>${esc(r.submittedAt)}</code></td></tr>
 <tr><td style="padding:.3rem 1rem .3rem 0;opacity:.7">countersign</td><td><code>Ed25519 ${esc(r.sig.keyId)}</code></td></tr>
+${r.pqSig ? `<tr><td style="padding:.3rem 1rem .3rem 0;opacity:.7">pq countersign</td><td><code>ML-DSA-87 ${esc(r.pqSig.keyId)}</code></td></tr>` : ''}
 ${incl}
 </table>
 <p>${esc(v.claim)}</p>

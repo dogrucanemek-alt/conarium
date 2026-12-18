@@ -1,17 +1,38 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
-import { createPrivateKey, createPublicKey } from 'crypto'
+import { createPrivateKey, createPublicKey, createHash, generateKeyPairSync } from 'crypto'
 import { mkdtempSync, rmSync, readFileSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import request from 'supertest'
-import { createHash } from 'crypto'
-import { createAnchorService, loadTokensFile, readTokensSnapshot, validateAnchorLog, verifyInclusionProof } from './anchor-service.js'
-import { GENESIS_HASH } from './audit-hash.js'
-import { verifyAnchorRecord } from './anchor-sign.js'
-import { generateKeyPair, type SigningKey, type VerifyKey } from './keys.js'
+import { createAnchorService, loadTokensFile, readLiveStore, readTokensSnapshot, validateAnchorLog, verifyInclusionProof } from './anchor-service.js'
+import { computeAnchorEntryHash, computeEntryHash, GENESIS_HASH } from './audit-hash.js'
+import { verifyAnchorRecord, verifyCountersignRecord } from './anchor-sign.js'
+import {
+  generateKeyPair,
+  generatePqKeyPair,
+  resetPqProbeForTests,
+  setPqProbeFaultForTests,
+  type SigningKey,
+  type VerifyKey,
+} from './keys.js'
 
 const HASH = 'sha256:' + 'ab'.repeat(32)
 const HASH2 = 'sha256:' + 'cd'.repeat(32)
+
+/** Node 20 and 22 cannot generate ML-DSA-87. Classic anchor tests above do not need it. */
+function mlDsaAvailable(): boolean {
+  try {
+    const generate = generateKeyPairSync as unknown as (
+      type: 'ml-dsa-87',
+    ) => { publicKey: { asymmetricKeyType?: string } }
+    const { publicKey } = generate('ml-dsa-87')
+    return publicKey.asymmetricKeyType === 'ml-dsa-87'
+  } catch {
+    return false
+  }
+}
+
+const mlDsa = mlDsaAvailable()
 
 let dir: string
 let signing: SigningKey
@@ -42,6 +63,7 @@ function svc(over: Partial<Parameters<typeof createAnchorService>[0]> = {}) {
 }
 
 beforeEach(() => {
+  resetPqProbeForTests()
   dir = mkdtempSync(join(tmpdir(), 'anchor-svc-'))
   const k = makeKey()
   signing = k.signing
@@ -365,6 +387,127 @@ describe('anchor service', () => {
     const { app } = svc()
     expect((await request(app).get('/anchor/does-not-exist')).status).toBe(404)
     expect((await request(app).get('/anchor/does-not-exist/ots')).status).toBe(404)
+  })
+})
+
+function pqMaterial() {
+  const pair = generatePqKeyPair()
+  return {
+    signing: { keyId: pair.keyId, privateKey: createPrivateKey(pair.privatePem) } satisfies SigningKey,
+    verify: { keyId: pair.keyId, publicKey: createPublicKey(pair.publicPem) } satisfies VerifyKey,
+    publicPem: pair.publicPem,
+    privatePem: pair.privatePem,
+  }
+}
+
+describe('anchor service hybrid ML-DSA-87', () => {
+  it('leaves the index unchanged when no PQ key is configured', async () => {
+    const { app } = svc()
+    const json = await request(app).get('/anchor').set('accept', 'application/json')
+    expect(json.body.pqKeyId).toBeUndefined()
+    expect(json.body.pqPublicKey).toBeUndefined()
+    const created = await request(app).post('/anchor').set('authorization', 'Bearer tok-a').send({ hash: HASH })
+    const html = await request(app).get(`/anchor/${created.body.id}`).set('accept', 'text/html')
+    expect(html.text).not.toContain('ML-DSA-87')
+    expect(created.body.pqSig).toBeUndefined()
+  })
+
+  it.skipIf(!mlDsa)('signs submit, stamp, and upgrade, and publishes both keys', async () => {
+    const pq = pqMaterial()
+    const { app, runStamp, runUpgrade, readStore } = svc({ pqSigningKey: pq.signing })
+    const created = await request(app).post('/anchor').set('authorization', 'Bearer tok-a').send({ hash: HASH })
+    expect(created.status).toBe(201)
+    expect(created.body.role).toBe('countersign-submit')
+    expect(created.body.edKeyId).toBe('test-anchor-key')
+    expect(created.body.pqKeyId).toBe(pq.signing.keyId)
+    expect(created.body.pqSig).toEqual({
+      alg: 'ML-DSA-87',
+      keyId: pq.signing.keyId,
+      value: expect.any(String),
+    })
+    expect(verifyCountersignRecord(created.body.countersign, 'hybrid-required', { ed25519: verify, pq: pq.verify }).ok).toBe(true)
+
+    expect((await runStamp()).stamped).toBe(1)
+    expect((await runUpgrade()).upgraded).toBe(1)
+    const rows = readStore()
+    expect(rows.map((row) => row.type)).toEqual(['submit', 'stamp', 'upgrade'])
+    for (const row of rows) {
+      const verdict = verifyCountersignRecord(row as unknown as Record<string, unknown>, 'hybrid-optional', {
+        ed25519: verify,
+        pq: pq.verify,
+      })
+      expect(verdict.ok).toBe(true)
+      expect(row.role).toBe(`countersign-${row.type}`)
+    }
+
+    const pem = await request(app).get('/anchor/key-pq.pem')
+    expect(pem.status).toBe(200)
+    expect(pem.text).toBe(pq.publicPem)
+    expect(pem.text).not.toMatch(/PRIVATE KEY/)
+    const keyId = await request(app).get('/anchor/key-pq.pem.keyid')
+    expect(keyId.text.trim()).toBe(pq.signing.keyId)
+
+    const index = await request(app).get('/anchor').set('accept', 'application/json')
+    expect(index.body.keyId).toBe('test-anchor-key')
+    expect(index.body.publicKey).toBe('https://anchor.example/anchor/key.pem')
+    expect(index.body.pqKeyId).toBe(pq.signing.keyId)
+    expect(index.body.pqPublicKey).toBe('https://anchor.example/anchor/key-pq.pem')
+    expect(index.body.pqKeyIdSidecar).toBe('https://anchor.example/anchor/key-pq.pem.keyid')
+
+    const html = await request(app).get('/anchor').set('accept', 'text/html')
+    expect(html.text).toContain('test-anchor-key')
+    expect(html.text).toContain(pq.signing.keyId)
+    expect(html.text).toContain('/anchor/key-pq.pem')
+    const recordHtml = await request(app).get(`/anchor/${created.body.id}`).set('accept', 'text/html')
+    expect(recordHtml.text).toContain('ML-DSA-87')
+    expect(recordHtml.text).toContain(pq.signing.keyId)
+  })
+
+  it.skipIf(!mlDsa)('refuses to serve a private PQ PEM', async () => {
+    const pq = pqMaterial()
+    const { app } = svc({ pqSigningKey: pq.signing, pqPublicPem: pq.privatePem })
+    const res = await request(app).get('/anchor/key-pq.pem')
+    expect(res.status).toBe(403)
+    expect(res.text).toMatch(/private key/)
+  })
+
+  it.skipIf(!mlDsa)('reads a mixed classic-then-hybrid log back after a restart', async () => {
+    const path = join(dir, 'anchors.jsonl')
+    const classic = svc({ storePath: path })
+    expect((await request(classic.app).post('/anchor').set('authorization', 'Bearer tok-a').send({ hash: HASH })).status).toBe(201)
+
+    const pq = pqMaterial()
+    const hybrid = svc({ storePath: path, pqSigningKey: pq.signing })
+    expect((await request(hybrid.app).post('/anchor').set('authorization', 'Bearer tok-a').send({ hash: HASH2 })).status).toBe(201)
+    expect((await hybrid.runStamp()).stamped).toBe(1)
+    expect((await hybrid.runUpgrade()).upgraded).toBe(1)
+
+    const rows = readLiveStore(path)
+    expect(rows.map((row) => row.type)).toEqual(['submit', 'submit', 'stamp', 'upgrade'])
+    expect(rows[0].pqSig).toBeUndefined()
+    expect(rows[1].role).toBe('countersign-submit')
+    expect(rows[2].role).toBe('countersign-stamp')
+    expect(rows[3].role).toBe('countersign-upgrade')
+    expect(computeEntryHash(rows[0] as unknown as Record<string, unknown>)).toBe(rows[0].hash)
+    expect(computeAnchorEntryHash(rows[0] as unknown as Record<string, unknown>)).toBe(rows[0].hash)
+    for (const row of rows.slice(1)) {
+      const record = row as unknown as Record<string, unknown>
+      expect(computeAnchorEntryHash(record)).toBe(row.hash)
+      expect(computeEntryHash(record)).not.toBe(row.hash)
+      expect(verifyCountersignRecord(record, 'hybrid-required', { ed25519: verify, pq: pq.verify }).ok).toBe(true)
+    }
+    expect(() => validateAnchorLog(rows)).not.toThrow()
+  })
+
+  it.skipIf(!mlDsa)('refuses to start when a PQ key is configured and the probe was faulted first', () => {
+    const pq = pqMaterial()
+    resetPqProbeForTests()
+    setPqProbeFaultForTests('both')
+    expect(() => svc({ pqSigningKey: pq.signing })).toThrow(/ML-DSA-87/)
+    expect(() => svc({ pqSigningKey: pq.signing })).toThrow(/unsupported/)
+    resetPqProbeForTests()
+    setPqProbeFaultForTests('both')
+    expect(() => svc()).not.toThrow()
   })
 })
 

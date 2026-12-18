@@ -15,9 +15,12 @@
  *                                  current signing key's derived public key
  *   CONARIUM_ANCHOR_SIGNING_KEY  — same shape, for the countersign service
  *   CONARIUM_ANCHOR_KEY_ID       — optional override; else read sidecar
+ *   CONARIUM_ANCHOR_PQ_SIGNING_KEY — ML-DSA-87 private PEM for a hybrid countersign
+ *   CONARIUM_ANCHOR_PQ_KEY_ID    — optional; must equal the id derived from that public key
  */
 import {
   generateKeyPairSync,
+  createHash,
   createPrivateKey,
   createPublicKey,
   sign as cryptoSign,
@@ -71,11 +74,27 @@ export function writeKeyPairFiles(
   return { privatePath, publicPath, keyIdPath, publicKeyIdPath }
 }
 
+/**
+ * Ed25519 sidecars. A missing file and an empty file are both "no id":
+ * the loader then requires an explicit key id. PQ loaders must not use
+ * this. An empty PQ sidecar is a present file with no id, and is refused.
+ */
 function readKeyIdSidecar(pemPath: string): KeyId | null {
   const sidecar = `${pemPath}.keyid`
   if (!existsSync(sidecar)) return null
   const raw = readFileSync(sidecar, 'utf-8').trim()
   return raw.length > 0 ? raw : null
+}
+
+/** Absent file → null (derive the id). Empty or whitespace-only file → refuse. */
+function readPqKeyIdSidecar(pemPath: string): string | null {
+  const sidecar = `${pemPath}.keyid`
+  if (!existsSync(sidecar)) return null
+  const raw = readFileSync(sidecar, 'utf-8').trim()
+  if (raw.length === 0) {
+    throw new Error(`empty keyId sidecar: ${sidecar}`)
+  }
+  return raw
 }
 
 /** POSIX only. win32 modes are meaningless — never fail-closed there. */
@@ -249,4 +268,221 @@ export function loadTrustStore(signingKey: SigningKey | null = null): Map<KeyId,
     }
   }
   return map
+}
+
+/** ML-DSA-87 signature length (FIPS 204). */
+export const ML_DSA_87_SIG_LEN = 4627
+
+const PQ_PROBE_MESSAGE = Buffer.from('conarium-pq-probe-v1')
+
+export type PqProbeFault = 'sign' | 'verify' | 'both'
+
+type PqProbeResult = 'untried' | 'ok' | 'unsupported'
+
+let pqProbeResult: PqProbeResult = 'untried'
+let pqProbeFault: PqProbeFault | undefined
+
+/**
+ * Test injection. Read on the first probe attempt and then cached with it.
+ * The probe does not read the environment. Call this before the first probe.
+ */
+export function setPqProbeFaultForTests(fault: PqProbeFault | undefined): void {
+  pqProbeFault = fault
+}
+
+/** Drops the cached probe result and the injected fault. */
+export function resetPqProbeForTests(): void {
+  pqProbeResult = 'untried'
+  pqProbeFault = undefined
+}
+
+function generateMlDsa87(): { publicKey: KeyObject; privateKey: KeyObject } {
+  const generate = generateKeyPairSync as unknown as (
+    type: 'ml-dsa-87',
+  ) => { publicKey: KeyObject; privateKey: KeyObject }
+  return generate('ml-dsa-87')
+}
+
+/**
+ * Whether this process can sign and verify ML-DSA-87. The first call is cached,
+ * including a failure. A fault injected before that call fails closed and does
+ * not generate a key.
+ */
+export function pqRuntimeReady(): boolean {
+  if (pqProbeResult === 'untried') {
+    pqProbeResult = runPqProbe() ? 'ok' : 'unsupported'
+  }
+  return pqProbeResult === 'ok'
+}
+
+function runPqProbe(): boolean {
+  const fault = pqProbeFault
+  if (fault === 'sign' || fault === 'verify' || fault === 'both') return false
+  try {
+    const { publicKey, privateKey } = generateMlDsa87()
+    if ((publicKey.asymmetricKeyType as string | undefined) !== 'ml-dsa-87') return false
+    const signature = cryptoSign(null, PQ_PROBE_MESSAGE, privateKey)
+    if (signature.length !== ML_DSA_87_SIG_LEN) return false
+    return cryptoVerify(null, PQ_PROBE_MESSAGE, publicKey, signature)
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Key id of an ML-DSA-87 public key: the first 8 bytes of SHA-256 over the
+ * SPKI DER, lowercase hex. The same derivation Cedulon uses for `kid`,
+ * written as hex so it fits the string key id on a JSON record. A key id
+ * only selects a key. Trust is the pinned public key.
+ */
+export function derivePqKeyId(publicKey: KeyObject): string {
+  const got = publicKey.asymmetricKeyType as string | undefined
+  if (got !== 'ml-dsa-87') {
+    throw new Error(`derivePqKeyId: expected ML-DSA-87, got ${got ?? 'unknown'}`)
+  }
+  const der = publicKey.export({ type: 'spki', format: 'der' })
+  return createHash('sha256').update(der).digest().subarray(0, 8).toString('hex')
+}
+
+export function generatePqKeyPair(): { privatePem: string; publicPem: string; keyId: string } {
+  const { privateKey, publicKey } = generateMlDsa87()
+  const got = privateKey.asymmetricKeyType as string | undefined
+  if (got !== 'ml-dsa-87') {
+    throw new Error(`generatePqKeyPair: expected ML-DSA-87, got ${got ?? 'unknown'}`)
+  }
+  return {
+    keyId: derivePqKeyId(publicKey),
+    privatePem: privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+    publicPem: publicKey.export({ type: 'spki', format: 'pem' }).toString(),
+  }
+}
+
+/** Write an ML-DSA-87 PEM pair and sidecars. The sidecar is the derived id. */
+export function writePqKeyPairFiles(dirBase: string): {
+  privatePath: string
+  publicPath: string
+  keyIdPath: string
+  publicKeyIdPath: string
+  keyId: string
+} {
+  const pair = generatePqKeyPair()
+  const privatePath = `${dirBase}.pem`
+  const publicPath = `${dirBase}.pub.pem`
+  const keyIdPath = `${privatePath}.keyid`
+  const publicKeyIdPath = `${publicPath}.keyid`
+  writeFileSync(privatePath, pair.privatePem, { encoding: 'utf-8', flag: 'wx', mode: 0o600 })
+  writeFileSync(publicPath, pair.publicPem, { encoding: 'utf-8', flag: 'wx' })
+  writeFileSync(keyIdPath, pair.keyId + '\n', { encoding: 'utf-8', flag: 'wx' })
+  writeFileSync(publicKeyIdPath, pair.keyId + '\n', { encoding: 'utf-8', flag: 'wx' })
+  if (platform() !== 'win32') {
+    chmodSync(privatePath, 0o600)
+  }
+  return { privatePath, publicPath, keyIdPath, publicKeyIdPath, keyId: pair.keyId }
+}
+
+function assertMlDsa87(got: string | undefined, what: string, path: string): void {
+  if (got !== 'ml-dsa-87') {
+    throw new Error(`${what}: expected ML-DSA-87, got ${got ?? 'unknown'} at ${path}`)
+  }
+}
+
+function pqKeyIdOrRefuse(derived: string, sidecar: string | null, explicit: string | undefined, what: string): string {
+  if (sidecar !== null && sidecar !== derived) {
+    throw new Error(`${what}: keyId sidecar does not match the ML-DSA-87 public key`)
+  }
+  const override = explicit?.trim()
+  if (override && override !== derived) {
+    throw new Error(`${what}: keyId does not match the ML-DSA-87 public key`)
+  }
+  return derived
+}
+
+export function loadPqSigningKeyFrom(
+  path: string,
+  opts: { keyId?: string; pathEnv?: string; keyIdEnv?: string } = {},
+): SigningKey {
+  const pathEnv = opts.pathEnv ?? 'CONARIUM_ANCHOR_PQ_SIGNING_KEY'
+  if (!existsSync(path)) {
+    throw new Error(`loadPqSigningKey: ${pathEnv} file not found: ${path}`)
+  }
+  assertKeyFilePerms(path)
+  let pem: string
+  try {
+    pem = readFileSync(path, 'utf-8')
+  } catch (err) {
+    throw new Error(`loadPqSigningKey: cannot read private key at ${path}: ${(err as Error).message}`)
+  }
+  let privateKey: KeyObject
+  try {
+    privateKey = createPrivateKey(pem)
+  } catch (err) {
+    throw new Error(`loadPqSigningKey: invalid ML-DSA-87 private PEM at ${path}: ${(err as Error).message}`)
+  }
+  assertMlDsa87(privateKey.asymmetricKeyType as string | undefined, 'loadPqSigningKey', path)
+  const derived = derivePqKeyId(createPublicKey(privateKey))
+  const keyId = pqKeyIdOrRefuse(derived, readPqKeyIdSidecar(path), opts.keyId, 'loadPqSigningKey')
+  return { keyId, privateKey }
+}
+
+/** ML-DSA-87 countersign key. Missing env is an error, same as the Ed25519 anchor loader. */
+export function loadAnchorPqSigningKey(): SigningKey {
+  const path = process.env.CONARIUM_ANCHOR_PQ_SIGNING_KEY
+  if (!path) {
+    throw new Error('loadAnchorPqSigningKey: missing CONARIUM_ANCHOR_PQ_SIGNING_KEY')
+  }
+  return loadPqSigningKeyFrom(path, {
+    keyId: process.env.CONARIUM_ANCHOR_PQ_KEY_ID,
+    pathEnv: 'CONARIUM_ANCHOR_PQ_SIGNING_KEY',
+    keyIdEnv: 'CONARIUM_ANCHOR_PQ_KEY_ID',
+  })
+}
+
+function pemLooksPrivate(text: string): boolean {
+  return /BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY/.test(text)
+}
+
+export function loadPqVerifyKey(path: string): VerifyKey {
+  if (!existsSync(path)) {
+    throw new Error(`loadPqVerifyKey: public key file not found: ${path}`)
+  }
+  let pem: string
+  try {
+    pem = readFileSync(path, 'utf-8')
+  } catch (err) {
+    throw new Error(`loadPqVerifyKey: cannot read public key at ${path}: ${(err as Error).message}`)
+  }
+  if (pemLooksPrivate(pem)) {
+    throw new Error(`loadPqVerifyKey: refusing a private PEM at ${path}`)
+  }
+  let publicKey: KeyObject
+  try {
+    publicKey = createPublicKey(pem)
+  } catch (err) {
+    throw new Error(`loadPqVerifyKey: invalid ML-DSA-87 public PEM at ${path}: ${(err as Error).message}`)
+  }
+  assertMlDsa87(publicKey.asymmetricKeyType as string | undefined, 'loadPqVerifyKey', path)
+  const keyId = pqKeyIdOrRefuse(derivePqKeyId(publicKey), readPqKeyIdSidecar(path), undefined, 'loadPqVerifyKey')
+  return { keyId, publicKey }
+}
+
+export function signHashPq(key: SigningKey, hash: string): string {
+  assertMlDsa87(key.privateKey.asymmetricKeyType as string | undefined, 'signHashPq', key.keyId)
+  if (!pqRuntimeReady()) {
+    throw new Error('signHashPq: ML-DSA-87 unsupported-runtime')
+  }
+  return cryptoSign(null, Buffer.from(hash, 'utf-8'), key.privateKey).toString('base64')
+}
+
+export function verifyHashPq(key: VerifyKey, hash: string, signatureBase64: string): boolean {
+  assertMlDsa87(key.publicKey.asymmetricKeyType as string | undefined, 'verifyHashPq', key.keyId)
+  if (!pqRuntimeReady()) {
+    throw new Error('verifyHashPq: ML-DSA-87 unsupported-runtime')
+  }
+  const sigBuf = decodeCanonicalBase64(signatureBase64)
+  if (!sigBuf) return false
+  try {
+    return cryptoVerify(null, Buffer.from(hash, 'utf-8'), key.publicKey, sigBuf)
+  } catch {
+    return false
+  }
 }
