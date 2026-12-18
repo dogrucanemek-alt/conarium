@@ -123,8 +123,10 @@ Exit codes (same class as `conarium-verify`):
 
 ## Two hashes, on purpose
 
-The countersign signature is over RFC 8785 JCS of the record with `sig`
-and `pqSig` removed (`src/receipt.ts` `canonicalize`). `edKeyId`,
+The countersign signature is over the record with `sig` and `pqSig`
+removed. The bytes signed are the UTF-8 string `sha256:` followed by the
+lowercase hex SHA-256 of that body's RFC 8785 JCS (`src/receipt.ts`
+`canonicalize`, `countersignDigest` in `src/anchor-sign.ts`). `edKeyId`,
 `pqKeyId` and `role` stay in that body, so both signatures cover them.
 The log chain hash for an anchor row is `computeAnchorEntryHash` in
 `src/audit-hash.ts`: the same `JSON.stringify` of insertion order as
@@ -151,8 +153,8 @@ whose only job is to be unambiguous to a reader who does not trust us.
 A record may carry a second signature beside Ed25519. It is absent
 unless the service was started with `CONARIUM_ANCHOR_PQ_SIGNING_KEY`
 pointing at an ML-DSA-87 private PEM. `CONARIUM_ANCHOR_PQ_KEY_ID`, if
-set, must equal the id derived from that public key or the process
-refuses the key. If the variable is set and this runtime cannot sign
+set to a non-empty value, must equal the id derived from that public key
+or the process refuses the key; an empty value is ignored. If the variable is set and this runtime cannot sign
 and verify ML-DSA-87, the process exits 2 before it listens. If the
 variable is unset, records are the Ed25519 records they were before.
 
@@ -164,8 +166,9 @@ variable is unset, records are the Ed25519 records they were before.
 | `pqSig` | outside the signed body | `{ alg: "ML-DSA-87", keyId, value }`. `value` is standard base64 of 4627 bytes. |
 
 `sig.value` stays the Ed25519 signature, 64 bytes. Both signatures are
-over one digest: JCS of the record with `sig` and `pqSig` removed.
-Neither signature covers the other's signature bytes.
+over the same bytes: the `sha256:` digest string above, computed with
+`sig` and `pqSig` removed. Neither signature covers the other's
+signature bytes.
 
 That is a different choice from binding the classic signature bytes
 into the post-quantum signature. Binding those bytes means a break of
@@ -253,8 +256,9 @@ is unchanged.
 ### Rollout and rollback
 
 Ship the verifiers before any service starts writing hybrid records.
-An older verifier drops only `sig`. A full hybrid record then fails its
-Ed25519 check, because `pqSig` is still inside the digest. A record
+An older verifier drops only `sig`. A full hybrid `submit` or `upgrade`
+record then fails its Ed25519 check, because `pqSig` is still inside the
+digest; a `stamp` record is refused earlier, by the older schema. A record
 with `pqSig` removed can still pass that older Ed25519 check: the body
 that names `pqKeyId` was what the classic signature covered. The new
 verifier is what refuses the removed signature.
