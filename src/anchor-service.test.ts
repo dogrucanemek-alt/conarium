@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
-import { createPrivateKey, createPublicKey, createHash } from 'crypto'
+import { createPrivateKey, createPublicKey, createHash, generateKeyPairSync } from 'crypto'
 import { spawn } from 'child_process'
 import { mkdtempSync, rmSync, readFileSync, writeFileSync } from 'fs'
 import { createServer } from 'net'
@@ -23,6 +23,21 @@ import {
 
 const HASH = 'sha256:' + 'ab'.repeat(32)
 const HASH2 = 'sha256:' + 'cd'.repeat(32)
+
+/** Node 20 and 22 cannot generate ML-DSA-87. Classic anchor tests above do not need it. */
+function mlDsaAvailable(): boolean {
+  try {
+    const generate = generateKeyPairSync as unknown as (
+      type: 'ml-dsa-87',
+    ) => { publicKey: { asymmetricKeyType?: string } }
+    const { publicKey } = generate('ml-dsa-87')
+    return publicKey.asymmetricKeyType === 'ml-dsa-87'
+  } catch {
+    return false
+  }
+}
+
+const mlDsa = mlDsaAvailable()
 
 let dir: string
 let signing: SigningKey
@@ -443,7 +458,7 @@ describe('anchor service hybrid ML-DSA-87', () => {
     expect(created.body.pqSig).toBeUndefined()
   })
 
-  it('signs submit, stamp, and upgrade, and publishes both keys', async () => {
+  it.skipIf(!mlDsa)('signs submit, stamp, and upgrade, and publishes both keys', async () => {
     const pq = pqMaterial()
     const { app, runStamp, runUpgrade, readStore } = svc({ pqSigningKey: pq.signing })
     const created = await request(app).post('/anchor').set('authorization', 'Bearer tok-a').send({ hash: HASH })
@@ -494,7 +509,7 @@ describe('anchor service hybrid ML-DSA-87', () => {
     expect(recordHtml.text).toContain(pq.signing.keyId)
   })
 
-  it('refuses to serve a private PQ PEM', async () => {
+  it.skipIf(!mlDsa)('refuses to serve a private PQ PEM', async () => {
     const pq = pqMaterial()
     const { app } = svc({ pqSigningKey: pq.signing, pqPublicPem: pq.privatePem })
     const res = await request(app).get('/anchor/key-pq.pem')
@@ -502,7 +517,7 @@ describe('anchor service hybrid ML-DSA-87', () => {
     expect(res.text).toMatch(/private key/)
   })
 
-  it('reads a mixed classic-then-hybrid log back after a restart', async () => {
+  it.skipIf(!mlDsa)('reads a mixed classic-then-hybrid log back after a restart', async () => {
     const path = join(dir, 'anchors.jsonl')
     const classic = svc({ storePath: path })
     expect((await request(classic.app).post('/anchor').set('authorization', 'Bearer tok-a').send({ hash: HASH })).status).toBe(201)
@@ -530,7 +545,7 @@ describe('anchor service hybrid ML-DSA-87', () => {
     expect(() => validateAnchorLog(rows)).not.toThrow()
   })
 
-  it('refuses to start when a PQ key is configured and the probe was faulted first', () => {
+  it.skipIf(!mlDsa)('refuses to start when a PQ key is configured and the probe was faulted first', () => {
     const pq = pqMaterial()
     resetPqProbeForTests()
     setPqProbeFaultForTests('both')
@@ -541,7 +556,7 @@ describe('anchor service hybrid ML-DSA-87', () => {
     expect(() => svc()).not.toThrow()
   })
 
-  it('exits 2 before listening when the PQ key is configured and the runtime probe fails', async () => {
+  it.skipIf(!mlDsa)('exits 2 before listening when the PQ key is configured and the runtime probe fails', async () => {
     const ed = writeKeyPairFiles(join(dir, 'ed'), 'bin-ed')
     const pq = writePqKeyPairFiles(join(dir, 'pq'))
     const tokens = join(dir, 'tokens.json')

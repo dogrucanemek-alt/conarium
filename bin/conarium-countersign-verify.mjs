@@ -21,6 +21,8 @@
  */
 import { createHash, createPublicKey, generateKeyPairSync, sign as cryptoSign, verify as cryptoVerify } from 'crypto'
 import { readFileSync, existsSync, writeSync } from 'fs'
+import { fileURLToPath } from 'node:url'
+import { resolve } from 'node:path'
 
 function canonicalize(obj) {
   return canonValue(obj)
@@ -280,6 +282,7 @@ function loadPqPubkey(path) {
   const sidecar = `${path}.keyid`
   if (existsSync(sidecar)) {
     const named = readFileSync(sidecar, 'utf-8').trim()
+    if (!named) return { error: `empty keyId sidecar: ${sidecar}`, code: 13 }
     if (named !== keyId) {
       return { error: `keyId sidecar does not match the ML-DSA-87 public key at ${path}`, code: 13 }
     }
@@ -287,7 +290,7 @@ function loadPqPubkey(path) {
   return { publicKey, keyId }
 }
 
-function judgeCountersign(rec, policy, edKey, pqKey) {
+function judgeCountersign(rec, policy, edKey, pqKey, capability = pqCapability()) {
   const ed = { status: 'ok' }
   const refusals = []
   if (rec.sig.alg !== 'Ed25519') {
@@ -302,17 +305,26 @@ function judgeCountersign(rec, policy, edKey, pqKey) {
     ed.status = 'invalid'
     refusals.push('ed25519-invalid')
   }
-  if (typeof rec.edKeyId === 'string' && rec.edKeyId !== rec.sig.keyId) {
+  const hasBody = typeof rec.pqKeyId === 'string' && rec.pqKeyId.length > 0
+  const hasSig = isPlain(rec.pqSig)
+  const hybrid = hasBody || hasSig
+  if (hybrid && (typeof rec.edKeyId !== 'string' || rec.edKeyId.length === 0)) {
+    ed.status = 'invalid'
+    ed.detail = 'hybrid record requires edKeyId'
+    if (!refusals.includes('ed25519-invalid')) refusals.push('ed25519-invalid')
+  } else if (typeof rec.edKeyId === 'string' && rec.edKeyId !== rec.sig.keyId) {
     ed.status = 'invalid'
     ed.detail = 'edKeyId does not match sig.keyId'
     if (!refusals.includes('ed25519-invalid')) refusals.push('ed25519-invalid')
   }
   const expected = ROLES[rec.type]
-  if (rec.role !== undefined && rec.role !== expected) refusals.push('wrong-role')
+  if (hybrid) {
+    if (typeof rec.role !== 'string' || rec.role !== expected) refusals.push('wrong-role')
+  } else if (rec.role !== undefined && rec.role !== expected) {
+    refusals.push('wrong-role')
+  }
 
   const pq = { status: 'missing' }
-  const hasBody = typeof rec.pqKeyId === 'string' && rec.pqKeyId.length > 0
-  const hasSig = isPlain(rec.pqSig)
   if (hasSig && !hasBody) {
     pq.status = 'invalid'
     pq.detail = 'pqSig present without pqKeyId'
@@ -329,7 +341,7 @@ function judgeCountersign(rec, policy, edKey, pqKey) {
     } else if (sig.keyId !== rec.pqKeyId || (pqKey.keyId && sig.keyId !== pqKey.keyId)) {
       pq.status = 'invalid'
       refusals.push('pq-key-mismatch')
-    } else if (pqCapability() !== 'capable') {
+    } else if (capability !== 'capable') {
       pq.status = 'unsupported-runtime'
       if (policy !== 'legacy') refusals.push('pq-unsupported-runtime')
     } else if (!pqKey.publicKey) {
@@ -433,7 +445,12 @@ async function main() {
   writeSync(1, `ed25519: ${verdict.ed.status}\n`)
   writeSync(1, `pq: ${verdict.pq.status}\n`)
   if (!verdict.ok) {
-    fail(13, verdict.ed.status !== 'ok' ? 'signature invalid' : `pq signature ${verdict.pq.status}`)
+    const reason = verdict.refusal === 'wrong-role'
+      ? 'wrong role'
+      : verdict.ed.status !== 'ok'
+        ? 'signature invalid'
+        : `pq signature ${verdict.pq.status}`
+    fail(13, reason)
   }
 
   let proof = null
@@ -457,4 +474,9 @@ async function main() {
   process.exit(0)
 }
 
-main().catch((err) => fail(15, `could not be checked: ${err.message}`))
+const invokedAsCli = Boolean(process.argv[1]) && resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+if (invokedAsCli) {
+  main().catch((err) => fail(15, `could not be checked: ${err.message}`))
+}
+
+export { judgeCountersign, countersignDigest }

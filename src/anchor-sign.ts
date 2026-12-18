@@ -173,7 +173,15 @@ function readEd(record: Record<string, unknown>, key: VerifyKey): Half {
   if (typeof raw.keyId !== 'string' || typeof raw.value !== 'string' || raw.keyId !== key.keyId) {
     return { report: { status: 'invalid' }, refusal: 'ed25519-invalid', blocks: true }
   }
-  if (typeof record.edKeyId === 'string' && record.edKeyId !== raw.keyId) {
+  const bodyId = record.edKeyId
+  if (isHybridRecord(record) && (typeof bodyId !== 'string' || bodyId.length === 0)) {
+    return {
+      report: { status: 'invalid', detail: 'hybrid record requires edKeyId' },
+      refusal: 'ed25519-invalid',
+      blocks: true,
+    }
+  }
+  if (typeof bodyId === 'string' && bodyId !== raw.keyId) {
     return { report: { status: 'invalid' }, refusal: 'ed25519-invalid', blocks: true }
   }
   if (!verifyHash(key, countersignDigest(record), raw.value)) {
@@ -182,11 +190,14 @@ function readEd(record: Record<string, unknown>, key: VerifyKey): Half {
   return { report: { status: 'ok' }, blocks: false }
 }
 
+function isHybridRecord(record: Record<string, unknown>): boolean {
+  const namedPq = typeof record.pqKeyId === 'string' && record.pqKeyId.length > 0
+  return namedPq || isPlain(record.pqSig)
+}
+
 function roleRefusal(record: Record<string, unknown>): string | undefined {
   const expected = typeof record.type === 'string' ? ROLE_BY_TYPE[record.type] : undefined
-  const namedPq = typeof record.pqKeyId === 'string' && record.pqKeyId.length > 0
-  const hybrid = namedPq || isPlain(record.pqSig)
-  if (record.role === undefined) return hybrid ? 'wrong-role' : undefined
+  if (!isHybridRecord(record) && record.role === undefined) return undefined
   if (typeof record.role !== 'string' || record.role !== expected) return 'wrong-role'
   return undefined
 }
@@ -255,11 +266,16 @@ function readPq(
 }
 
 /**
- * Reports each signature on its own. `legacy` decides on Ed25519 and still
- * refuses a body that claims a PQ key and has no intact `pqSig`. `hybrid-optional`
- * checks a PQ signature when one is present and refuses one it cannot check.
- * `hybrid-required` refuses a missing PQ signature. A pinned PQ key is the
- * full public key: a record with no `pqSig` is refused under every policy.
+ * Reports each signature on its own. A record with `pqKeyId` or `pqSig` must
+ * carry `role` and `edKeyId`; `role` must match `type`; each signature's
+ * `keyId` must match the body.
+ *
+ * A pinned PQ key requires a `pqSig` under every policy, including `legacy`.
+ * When this runtime can verify ML-DSA-87, that signature must verify, including
+ * under `legacy`. When it cannot, the PQ half is `unsupported-runtime`:
+ * `legacy` reports it and does not refuse; `hybrid-optional` and
+ * `hybrid-required` refuse. A body that names `pqKeyId` and has no `pqSig`
+ * is refused under every policy.
  */
 export function verifyCountersignRecord(
   record: Record<string, unknown>,

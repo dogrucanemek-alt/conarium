@@ -3,7 +3,7 @@
  * RED 2026-08-15: bin/conarium-countersign-verify.mjs does not exist.
  */
 import { spawnSync } from 'node:child_process'
-import { generateKeyPairSync } from 'node:crypto'
+import { generateKeyPairSync, sign as cryptoSign } from 'node:crypto'
 import { mkdtempSync, writeFileSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -12,7 +12,8 @@ import assert from 'node:assert'
 import request from 'supertest'
 import { createPrivateKey } from 'node:crypto'
 import { createAnchorService } from '../dist/anchor-service.js'
-import { buildHybridVectors } from './countersign_hybrid_vectors.mjs'
+import { buildHybridVectors, HYBRID_SKIP_REASON } from './countersign_hybrid_vectors.mjs'
+import { countersignDigest, judgeCountersign } from '../bin/conarium-countersign-verify.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const BIN = join(ROOT, 'bin', 'conarium-countersign-verify.mjs')
@@ -93,6 +94,84 @@ assert.equal(cap.code, 0, cap.stderr)
 const capability = cap.stdout.trim()
 assert.ok(capability === 'capable' || capability === 'incapable', capability)
 
+// The pinned-key rule, exercised without ML-DSA: an incapable runtime reports
+// unsupported-runtime and legacy does not refuse. Stricter policies do.
+// A hybrid record still needs role and edKeyId on that same runtime.
+{
+  const pair = generateKeyPairSync('ed25519')
+  const edKey = { publicKey: pair.publicKey, keyId: 'ed-policy' }
+  const pqId = '0011223344556677'
+  const pin = { publicKey: null, keyId: pqId }
+  const base = {
+    type: 'submit',
+    id: 'policy',
+    digest: 'sha256:' + 'ab'.repeat(32),
+    hash: '11'.repeat(32),
+    seq: 1,
+    prevHash: '00'.repeat(32),
+    owner: 'acme',
+  }
+  function judge(body, policy) {
+    const digest = countersignDigest(body)
+    const rec = {
+      ...body,
+      sig: {
+        alg: 'Ed25519',
+        keyId: edKey.keyId,
+        value: cryptoSign(null, Buffer.from(digest, 'utf8'), pair.privateKey).toString('base64'),
+      },
+    }
+    if (typeof body.pqKeyId === 'string') {
+      rec.pqSig = { alg: 'ML-DSA-87', keyId: body.pqKeyId, value: Buffer.from('pq').toString('base64') }
+    }
+    return judgeCountersign(rec, policy, edKey, pin, 'incapable')
+  }
+  const full = { ...base, edKeyId: edKey.keyId, pqKeyId: pqId, role: 'countersign-submit' }
+  const legacy = judge(full, 'legacy')
+  assert.equal(legacy.ok, true, `legacy pinned incapable should pass: ${legacy.refusal}`)
+  assert.equal(legacy.ed.status, 'ok')
+  assert.equal(legacy.pq.status, 'unsupported-runtime')
+  const optional = judge(full, 'hybrid-optional')
+  assert.equal(optional.ok, false)
+  assert.equal(optional.refusal, 'pq-unsupported-runtime')
+  assert.equal(optional.pq.status, 'unsupported-runtime')
+  const required = judge(full, 'hybrid-required')
+  assert.equal(required.ok, false)
+  assert.equal(required.refusal, 'pq-unsupported-runtime')
+  const noRole = judge({ ...base, edKeyId: edKey.keyId, pqKeyId: pqId }, 'legacy')
+  assert.equal(noRole.ok, false)
+  assert.equal(noRole.refusal, 'wrong-role')
+  assert.equal(noRole.ed.status, 'ok')
+  assert.equal(noRole.pq.status, 'unsupported-runtime')
+  const noEd = judge({ ...base, pqKeyId: pqId, role: 'countersign-submit' }, 'legacy')
+  assert.equal(noEd.ok, false)
+  assert.equal(noEd.refusal, 'ed25519-invalid')
+  assert.equal(noEd.ed.status, 'invalid')
+  const classic = judge(base, 'legacy')
+  assert.equal(classic.ok, true, classic.refusal)
+  assert.equal(classic.pq.status, 'missing')
+}
+console.log('PASS  ::  pinned PQ key under legacy does not refuse an unchecked signature')
+
+if (capability === 'capable') {
+  const pq = generateKeyPairSync('ml-dsa-87')
+  const pqPath = join(dir, 'empty-pq.pub.pem')
+  writeFileSync(pqPath, pq.publicKey.export({ type: 'spki', format: 'pem' }))
+  writeFileSync(pqPath + '.keyid', '\n')
+  const emptySidecar = run([recPath, '--pubkey', pubPath, '--pubkey-pq', pqPath])
+  assert.equal(emptySidecar.code, 13, emptySidecar.stderr)
+  assert.match(emptySidecar.stderr, /empty keyId sidecar/)
+  console.log('PASS  ::  empty PQ key-id sidecar refused')
+} else {
+  console.log('SKIP  empty PQ key-id sidecar: this runtime has no ML-DSA-87')
+}
+
+const skipped = await buildHybridVectors({ probe: () => null, quiet: true })
+assert.equal(skipped.hybridSkipped, true)
+assert.equal(skipped.reason, HYBRID_SKIP_REASON)
+assert.ok(skipped.cases.length >= 2)
+assert.ok(skipped.cases.every((c) => c.pinPq === false))
+
 const vectors = await buildHybridVectors()
 for (const c of vectors.cases) {
   const args = [c.file, '--pubkey', vectors.edPub, '--policy', c.policy]
@@ -106,5 +185,9 @@ for (const c of vectors.cases) {
 }
 
 console.log('PASS  ::  conarium-countersign-verify exit codes 0 / 13 / 15 / 20')
-console.log(`PASS  ::  hybrid countersign vectors (${capability})`)
+if (vectors.hybridSkipped) {
+  console.log(`SKIP  ::  hybrid countersign vectors (${vectors.reason})`)
+} else {
+  console.log(`PASS  ::  hybrid countersign vectors (${capability})`)
+}
 process.exit(0)

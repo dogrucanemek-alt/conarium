@@ -1,4 +1,4 @@
-import { createPrivateKey, createPublicKey } from 'crypto'
+import { createPrivateKey, createPublicKey, generateKeyPairSync } from 'crypto'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   countersignBody,
@@ -19,6 +19,21 @@ import {
   verifyHash,
   verifyHashPq,
 } from './keys.js'
+
+/** Node 20 and 22 throw on ML-DSA-87. The classic suite below does not need it. */
+function mlDsaAvailable(): boolean {
+  try {
+    const generate = generateKeyPairSync as unknown as (
+      type: 'ml-dsa-87',
+    ) => { publicKey: { asymmetricKeyType?: string } }
+    const { publicKey } = generate('ml-dsa-87')
+    return publicKey.asymmetricKeyType === 'ml-dsa-87'
+  } catch {
+    return false
+  }
+}
+
+const mlDsa = mlDsaAvailable()
 
 function keys() {
   const pair = generateKeyPair('sign-test')
@@ -89,7 +104,7 @@ afterEach(() => {
   resetPqProbeForTests()
 })
 
-describe('hybrid countersign records', () => {
+describe.skipIf(!mlDsa)('hybrid countersign records', () => {
   function material() {
     const ed = keys()
     const pqPair = generatePqKeyPair()
@@ -210,6 +225,43 @@ describe('hybrid countersign records', () => {
     expect(required.refusal).toBe('pq-missing')
   })
 
+  it('refuses a hybrid record that omits role even when both signatures verify', () => {
+    const { ed, pq, pins } = material()
+    const signed = signAnchorRecord(hybridInput('submit'), ed.signing, pq.signing)
+    const body = countersignBody(signed)
+    delete body.role
+    const resigned = resign(body, ed.signing, pq.signing)
+    const verdict = verifyCountersignRecord(resigned, 'legacy', pins)
+    expect(verdict.ok).toBe(false)
+    expect(verdict.refusal).toBe('wrong-role')
+    expect(verdict.ed25519.status).toBe('ok')
+    expect(verdict.pq.status).toBe('ok')
+  })
+
+  it('refuses a hybrid record that omits edKeyId even when both signatures verify', () => {
+    const { ed, pq, pins } = material()
+    const signed = signAnchorRecord(hybridInput('stamp'), ed.signing, pq.signing)
+    const body = countersignBody(signed)
+    delete body.edKeyId
+    const resigned = resign(body, ed.signing, pq.signing)
+    const verdict = verifyCountersignRecord(resigned, 'legacy', pins)
+    expect(verdict.ok).toBe(false)
+    expect(verdict.ed25519.status).toBe('invalid')
+    expect(verdict.pq.status).toBe('ok')
+    expect(verdict.refusal).toBe('ed25519-invalid')
+  })
+
+  it('refuses a pinned PQ signature that does not verify, including under legacy', () => {
+    const { ed, pq, pins } = material()
+    const signed = signAnchorRecord(hybridInput('submit'), ed.signing, pq.signing)
+    const bad = { ...signed, pqSig: { ...signed.pqSig, value: flipCanonical(signed.pqSig.value) } }
+    const verdict = verifyCountersignRecord(bad, 'legacy', pins)
+    expect(verdict.ok).toBe(false)
+    expect(verdict.pq.status).toBe('invalid')
+    expect(verdict.refusal).toBe('pq-invalid')
+    expect(verdict.ed25519.status).toBe('ok')
+  })
+
   it('refuses an orphan pqSig, a wrong role, and a wrong algorithm by name', () => {
     const { ed, pq, pins } = material()
     const signed = signAnchorRecord(hybridInput('submit'), ed.signing, pq.signing)
@@ -258,7 +310,7 @@ describe('hybrid countersign records', () => {
     expect(verifyCountersignRecord(signed, 'hybrid-optional', pins).ok).toBe(true)
   })
 
-  it('reports unsupported-runtime when the probe was faulted before verification', () => {
+  it('accepts legacy when a pinned PQ signature cannot be checked, and refuses the stricter policies', () => {
     const { ed, pq, pins } = material()
     const signed = signAnchorRecord(hybridInput('upgrade'), ed.signing, pq.signing)
     resetPqProbeForTests()

@@ -74,11 +74,27 @@ export function writeKeyPairFiles(
   return { privatePath, publicPath, keyIdPath, publicKeyIdPath }
 }
 
+/**
+ * Ed25519 sidecars. A missing file and an empty file are both "no id":
+ * the loader then requires an explicit key id. PQ loaders must not use
+ * this. An empty PQ sidecar is a present file with no id, and is refused.
+ */
 function readKeyIdSidecar(pemPath: string): KeyId | null {
   const sidecar = `${pemPath}.keyid`
   if (!existsSync(sidecar)) return null
   const raw = readFileSync(sidecar, 'utf-8').trim()
   return raw.length > 0 ? raw : null
+}
+
+/** Absent file → null (derive the id). Empty or whitespace-only file → refuse. */
+function readPqKeyIdSidecar(pemPath: string): string | null {
+  const sidecar = `${pemPath}.keyid`
+  if (!existsSync(sidecar)) return null
+  const raw = readFileSync(sidecar, 'utf-8').trim()
+  if (raw.length === 0) {
+    throw new Error(`empty keyId sidecar: ${sidecar}`)
+  }
+  return raw
 }
 
 /** POSIX only. win32 modes are meaningless — never fail-closed there. */
@@ -404,7 +420,7 @@ export function loadPqSigningKeyFrom(
   }
   assertMlDsa87(privateKey.asymmetricKeyType as string | undefined, 'loadPqSigningKey', path)
   const derived = derivePqKeyId(createPublicKey(privateKey))
-  const keyId = pqKeyIdOrRefuse(derived, readKeyIdSidecar(path), opts.keyId, 'loadPqSigningKey')
+  const keyId = pqKeyIdOrRefuse(derived, readPqKeyIdSidecar(path), opts.keyId, 'loadPqSigningKey')
   return { keyId, privateKey }
 }
 
@@ -445,7 +461,7 @@ export function loadPqVerifyKey(path: string): VerifyKey {
     throw new Error(`loadPqVerifyKey: invalid ML-DSA-87 public PEM at ${path}: ${(err as Error).message}`)
   }
   assertMlDsa87(publicKey.asymmetricKeyType as string | undefined, 'loadPqVerifyKey', path)
-  const keyId = pqKeyIdOrRefuse(derivePqKeyId(publicKey), readKeyIdSidecar(path), undefined, 'loadPqVerifyKey')
+  const keyId = pqKeyIdOrRefuse(derivePqKeyId(publicKey), readPqKeyIdSidecar(path), undefined, 'loadPqVerifyKey')
   return { keyId, publicKey }
 }
 

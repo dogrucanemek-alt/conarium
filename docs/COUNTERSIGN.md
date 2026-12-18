@@ -182,7 +182,10 @@ The key id only selects a key. Trust is the pinned public key, the
 whole SPKI, not the id and not a sidecar file by itself.
 
 The public half is served at `GET /anchor/key-pq.pem` and the id at
-`GET /anchor/key-pq.pem.keyid`. `GET /anchor` lists `pqKeyId`,
+`GET /anchor/key-pq.pem.keyid`. A `.keyid` file beside an ML-DSA-87
+PEM must be that derived id. A missing file means the id is derived
+from the key. An empty file is refused by the key loader and by the
+verifiers. `GET /anchor` lists `pqKeyId`,
 `pqPublicKey` and `pqKeyIdSidecar` when a PQ key is configured. The
 HTML record page shows `ML-DSA-87` and that key id on a hybrid row.
 A private PEM is not served.
@@ -197,12 +200,28 @@ The caller names the policy. A record cannot lower it.
 | `hybrid-optional` | required | if `pqSig` is present it is checked; a broken or unchecked one is a refusal; a classic record with no PQ material and no pinned PQ key passes |
 | `hybrid-required` | required | no `pqSig` is a refusal |
 
-These are refused under every policy: a body that names `pqKeyId` and
-has no `pqSig`; a `pqSig` whose `keyId` is not the body's `pqKeyId`; a
-`pqSig` with no `pqKeyId`; a `pqSig` that does not verify; an algorithm
-other than `Ed25519` or `ML-DSA-87` by name; a `role` that does not
-match `type`. Pinning a PQ public key means the record must carry a
-`pqSig` that verifies under that key, including under `legacy`.
+A record that carries `pqKeyId` or `pqSig` is a hybrid record. It must
+also carry `role` and `edKeyId`. `role` must match `type`. Each
+signature's `keyId` must match the body: `sig.keyId` is `edKeyId`, and
+`pqSig.keyId` is `pqKeyId`. A classic record, with neither `pqKeyId`
+nor `pqSig`, may omit `role`, `edKeyId`, and `pqKeyId`. If it names a
+`role` or an `edKeyId`, that value still has to match.
+
+These are refused under every policy, including `legacy`: a body that
+names `pqKeyId` and has no `pqSig`; a `pqSig` with no `pqKeyId`; a
+`pqSig` whose `keyId` is not the body's `pqKeyId`; an Ed25519
+`sig.keyId` that is not the body's `edKeyId`; a hybrid record with no
+`role` or no `edKeyId`; a `role` that does not match `type`; an
+algorithm other than `Ed25519` or `ML-DSA-87` by name.
+
+Pinning a PQ public key means the record must carry a `pqSig` under
+every policy, including `legacy`. When this runtime can verify
+ML-DSA-87, that signature must verify under the pinned key, including
+under `legacy`. When it cannot, the PQ half is `unsupported-runtime`.
+`legacy` reports that status and does not refuse the record for it.
+`hybrid-optional` and `hybrid-required` refuse. The table above is
+this rule: a present signature that cannot be checked does not by
+itself fail a `legacy` record, and it does fail the other two.
 `stamp` is a record type the verifiers accept, with `submit` and
 `upgrade`.
 

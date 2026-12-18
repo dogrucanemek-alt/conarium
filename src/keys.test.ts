@@ -1,4 +1,4 @@
-import { createPrivateKey, createPublicKey } from 'crypto'
+import { createPrivateKey, createPublicKey, generateKeyPairSync } from 'crypto'
 import { mkdtempSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -21,6 +21,21 @@ import {
 } from './keys.js'
 
 const dirs: string[] = []
+
+/** This process can generate an ML-DSA-87 key. Node 20 and 22 cannot. Does not touch the cached probe. */
+function mlDsaAvailable(): boolean {
+  try {
+    const generate = generateKeyPairSync as unknown as (
+      type: 'ml-dsa-87',
+    ) => { publicKey: { asymmetricKeyType?: string } }
+    const { publicKey } = generate('ml-dsa-87')
+    return publicKey.asymmetricKeyType === 'ml-dsa-87'
+  } catch {
+    return false
+  }
+}
+
+const mlDsa = mlDsaAvailable()
 
 function scratch(): string {
   const dir = mkdtempSync(join(tmpdir(), 'cnr-pq-'))
@@ -46,7 +61,7 @@ describe('ML-DSA-87 keys', () => {
     expect(verifyHash(verify, hash + 'x', sig)).toBe(false)
   })
 
-  it('generates an ML-DSA-87 pair whose key id is derived from the SPKI', () => {
+  it.skipIf(!mlDsa)('generates an ML-DSA-87 pair whose key id is derived from the SPKI', () => {
     const pair = generatePqKeyPair()
     const publicKey = createPublicKey(pair.publicPem)
     const privateKey = createPrivateKey(pair.privatePem)
@@ -56,7 +71,7 @@ describe('ML-DSA-87 keys', () => {
     expect(pair.keyId).toMatch(/^[0-9a-f]{16}$/)
   })
 
-  it('signs and verifies a hash, and one changed byte fails', () => {
+  it.skipIf(!mlDsa)('signs and verifies a hash, and one changed byte fails', () => {
     const pair = generatePqKeyPair()
     const signing = { keyId: pair.keyId, privateKey: createPrivateKey(pair.privatePem) }
     const verify = { keyId: pair.keyId, publicKey: createPublicKey(pair.publicPem) }
@@ -69,7 +84,7 @@ describe('ML-DSA-87 keys', () => {
     expect(verifyHashPq(verify, hash, flipped.toString('base64'))).toBe(false)
   })
 
-  it('loads a private PEM and a public PEM when the sidecar matches the derived id', () => {
+  it.skipIf(!mlDsa)('loads a private PEM and a public PEM when the sidecar matches the derived id', () => {
     const dir = scratch()
     const written = writePqKeyPairFiles(join(dir, 'pq'))
     const signing = loadPqSigningKeyFrom(written.privatePath)
@@ -80,7 +95,7 @@ describe('ML-DSA-87 keys', () => {
     expect(verifyHashPq(verify, hash, signHashPq(signing, hash))).toBe(true)
   })
 
-  it('uses the derived id when the PQ sidecar is absent', () => {
+  it.skipIf(!mlDsa)('uses the derived id when the PQ sidecar is absent', () => {
     const dir = scratch()
     const pair = generatePqKeyPair()
     const path = join(dir, 'pq.pem')
@@ -89,7 +104,20 @@ describe('ML-DSA-87 keys', () => {
     expect(signing.keyId).toBe(pair.keyId)
   })
 
-  it('refuses a PQ sidecar that is not the derived id', () => {
+  it.skipIf(!mlDsa)('refuses an empty PQ key-id sidecar instead of treating it as absent', () => {
+    const dir = scratch()
+    const pair = generatePqKeyPair()
+    const privatePath = join(dir, 'pq.pem')
+    const publicPath = join(dir, 'pq.pub.pem')
+    writeFileSync(privatePath, pair.privatePem, { mode: 0o600 })
+    writeFileSync(publicPath, pair.publicPem)
+    writeFileSync(privatePath + '.keyid', '\n')
+    writeFileSync(publicPath + '.keyid', '   \n')
+    expect(() => loadPqSigningKeyFrom(privatePath)).toThrow(/empty keyId sidecar/)
+    expect(() => loadPqVerifyKey(publicPath)).toThrow(/empty keyId sidecar/)
+  })
+
+  it.skipIf(!mlDsa)('refuses a PQ sidecar that is not the derived id', () => {
     const dir = scratch()
     const pair = generatePqKeyPair()
     const path = join(dir, 'pq.pem')
@@ -109,7 +137,7 @@ describe('ML-DSA-87 keys', () => {
     expect(() => loadPqSigningKeyFrom(path)).toThrow(/ed25519/)
   })
 
-  it('refuses a public PEM whose sidecar does not match, and a private PEM presented as public', () => {
+  it.skipIf(!mlDsa)('refuses a public PEM whose sidecar does not match, and a private PEM presented as public', () => {
     const dir = scratch()
     const written = writePqKeyPairFiles(join(dir, 'pq'))
     writeFileSync(written.publicKeyIdPath, 'ffffeeeeddddcccc\n')
@@ -117,7 +145,7 @@ describe('ML-DSA-87 keys', () => {
     expect(() => loadPqVerifyKey(written.privatePath)).toThrow(/private PEM/)
   })
 
-  it('reads CONARIUM_ANCHOR_PQ_SIGNING_KEY and refuses a mismatched CONARIUM_ANCHOR_PQ_KEY_ID', () => {
+  it.skipIf(!mlDsa)('reads CONARIUM_ANCHOR_PQ_SIGNING_KEY and refuses a mismatched CONARIUM_ANCHOR_PQ_KEY_ID', () => {
     const dir = scratch()
     const written = writePqKeyPairFiles(join(dir, 'anchor-pq'))
     const prevPath = process.env.CONARIUM_ANCHOR_PQ_SIGNING_KEY
@@ -138,9 +166,9 @@ describe('ML-DSA-87 keys', () => {
 
   it('caches the runtime probe, and a fault set before the first probe fails closed until reset', () => {
     resetPqProbeForTests()
-    expect(pqRuntimeReady()).toBe(true)
+    expect(pqRuntimeReady()).toBe(mlDsa)
     setPqProbeFaultForTests('both')
-    expect(pqRuntimeReady()).toBe(true)
+    expect(pqRuntimeReady()).toBe(mlDsa)
 
     resetPqProbeForTests()
     setPqProbeFaultForTests('sign')
@@ -152,6 +180,6 @@ describe('ML-DSA-87 keys', () => {
     expect(pqRuntimeReady()).toBe(false)
 
     resetPqProbeForTests()
-    expect(pqRuntimeReady()).toBe(true)
+    expect(pqRuntimeReady()).toBe(mlDsa)
   })
 })

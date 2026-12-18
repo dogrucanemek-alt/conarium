@@ -469,6 +469,15 @@ func asString(v any) (string, bool) {
 	return s, ok
 }
 
+func hasRefusal(refusals []string, name string) bool {
+	for _, r := range refusals {
+		if r == name {
+			return true
+		}
+	}
+	return false
+}
+
 func asMap(v any) (map[string]any, bool) {
 	m, ok := v.(map[string]any)
 	return m, ok
@@ -837,8 +846,14 @@ func loadPqPin(path string) (pqPin, int, string) {
 	}
 	keyID := derivePqKeyID(block.Bytes)
 	sidecar := path + ".keyid"
-	if named, err := os.ReadFile(sidecar); err == nil && strings.TrimSpace(string(named)) != keyID {
-		return pqPin{}, 13, fmt.Sprintf("keyId sidecar does not match the ML-DSA-87 public key at %s", path)
+	if named, err := os.ReadFile(sidecar); err == nil {
+		id := strings.TrimSpace(string(named))
+		if id == "" {
+			return pqPin{}, 13, fmt.Sprintf("empty keyId sidecar: %s", sidecar)
+		}
+		if id != keyID {
+			return pqPin{}, 13, fmt.Sprintf("keyId sidecar does not match the ML-DSA-87 public key at %s", path)
+		}
 	}
 	return pqPin{pem: string(raw), keyID: keyID}, 0, ""
 }
@@ -856,7 +871,7 @@ func countersignRole(typ string) string {
 	}
 }
 
-func judgeCountersign(rec map[string]any, typ, policy string, keys map[string]ed25519.PublicKey, pin pqPin, digest string) (string, string, []string) {
+func judgeCountersign(rec map[string]any, typ, policy string, keys map[string]ed25519.PublicKey, pin pqPin, digest, capability string) (string, string, []string) {
 	edStatus := "ok"
 	pqStatus := "missing"
 	var refusals []string
@@ -871,26 +886,31 @@ func judgeCountersign(rec map[string]any, typ, policy string, keys map[string]ed
 		edStatus = "invalid"
 		refusals = append(refusals, "ed25519-invalid")
 	}
-	if named, ok := asString(rec["edKeyId"]); ok && named != keyID {
-		edStatus = "invalid"
-		pinned := false
-		for _, r := range refusals {
-			if r == "ed25519-invalid" {
-				pinned = true
-				break
-			}
-		}
-		if !pinned {
-			refusals = append(refusals, "ed25519-invalid")
-		}
-	}
-	if role, ok := asString(rec["role"]); ok && role != countersignRole(typ) {
-		refusals = append(refusals, "wrong-role")
-	}
-
 	bodyID, bodyOK := asString(rec["pqKeyId"])
 	hasBody := bodyOK && bodyID != ""
 	pqSig, hasSig := asMap(rec["pqSig"])
+	hybrid := hasBody || hasSig
+	if edNamed, edOK := asString(rec["edKeyId"]); hybrid && (!edOK || edNamed == "") {
+		edStatus = "invalid"
+		if !hasRefusal(refusals, "ed25519-invalid") {
+			refusals = append(refusals, "ed25519-invalid")
+		}
+	} else if named, ok := asString(rec["edKeyId"]); ok && named != keyID {
+		edStatus = "invalid"
+		if !hasRefusal(refusals, "ed25519-invalid") {
+			refusals = append(refusals, "ed25519-invalid")
+		}
+	}
+	role, roleOK := asString(rec["role"])
+	expectedRole := countersignRole(typ)
+	if hybrid {
+		if !roleOK || role != expectedRole {
+			refusals = append(refusals, "wrong-role")
+		}
+	} else if roleOK && role != expectedRole {
+		refusals = append(refusals, "wrong-role")
+	}
+
 	if hasSig && !hasBody {
 		pqStatus = "invalid"
 		refusals = append(refusals, "pq-orphaned")
@@ -907,7 +927,7 @@ func judgeCountersign(rec map[string]any, typ, policy string, keys map[string]ed
 		} else if sigKey != bodyID || (pin.keyID != "" && sigKey != pin.keyID) {
 			pqStatus = "invalid"
 			refusals = append(refusals, "pq-key-mismatch")
-		} else if pqVerifierCapability() != "capable" {
+		} else if capability != "capable" {
 			pqStatus = "unsupported-runtime"
 			if policy != "legacy" {
 				refusals = append(refusals, "pq-unsupported-runtime")
@@ -1008,12 +1028,14 @@ func runCountersign(opts options) int {
 	if err != nil {
 		return fail(20, err.Error(), false, nil)
 	}
-	edStatus, pqStatus, refusals := judgeCountersign(rec, typ, policy, keys, pin, digest)
+	edStatus, pqStatus, refusals := judgeCountersign(rec, typ, policy, keys, pin, digest, pqVerifierCapability())
 	fmt.Printf("ed25519: %s\n", edStatus)
 	fmt.Printf("pq: %s\n", pqStatus)
 	if len(refusals) > 0 {
 		reason := "signature invalid"
-		if edStatus == "ok" {
+		if refusals[0] == "wrong-role" {
+			reason = "wrong role"
+		} else if edStatus == "ok" {
 			reason = "pq signature " + pqStatus
 		}
 		return fail(13, reason, false, nil)
