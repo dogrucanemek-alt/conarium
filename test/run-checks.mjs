@@ -63,6 +63,7 @@ export const CHECKS = [
   'test/anchor_wiring.mjs',
   'test/limitations_locale.mjs',
   'test/countersign_verify.mjs',
+  'test/anchor_service_pq_probe.mjs',
   'deploy/anchor-service/dry-run.mjs',
   'test/spec_exitcode_drift.mjs',
   'test/spec_wire_contract.mjs',

@@ -1,11 +1,8 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { createPrivateKey, createPublicKey, createHash, generateKeyPairSync } from 'crypto'
-import { spawn } from 'child_process'
 import { mkdtempSync, rmSync, readFileSync, writeFileSync } from 'fs'
-import { createServer } from 'net'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { fileURLToPath } from 'url'
 import request from 'supertest'
 import { createAnchorService, loadTokensFile, readLiveStore, readTokensSnapshot, validateAnchorLog, verifyInclusionProof } from './anchor-service.js'
 import { computeAnchorEntryHash, computeEntryHash, GENESIS_HASH } from './audit-hash.js'
@@ -15,8 +12,6 @@ import {
   generatePqKeyPair,
   resetPqProbeForTests,
   setPqProbeFaultForTests,
-  writeKeyPairFiles,
-  writePqKeyPairFiles,
   type SigningKey,
   type VerifyKey,
 } from './keys.js'
@@ -405,47 +400,6 @@ function pqMaterial() {
   }
 }
 
-function freePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const server = createServer()
-    server.listen(0, '127.0.0.1', () => {
-      const address = server.address()
-      const port = typeof address === 'object' && address ? address.port : 0
-      server.close(() => resolve(port))
-    })
-    server.on('error', reject)
-  })
-}
-
-const ANCHOR_BIN = fileURLToPath(new URL('../bin/conarium-anchor-service.mjs', import.meta.url))
-
-function runAnchorBin(env: NodeJS.ProcessEnv, timeoutMs = 8000): Promise<{ code: number | null; stdout: string; stderr: string }> {
-  return new Promise((resolve) => {
-    const child = spawn(process.execPath, [ANCHOR_BIN], { env, stdio: ['ignore', 'pipe', 'pipe'] })
-    let stdout = ''
-    let stderr = ''
-    let settled = false
-    const finish = (code: number | null) => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      resolve({ code, stdout, stderr })
-    }
-    const timer = setTimeout(() => {
-      child.kill()
-      finish(null)
-    }, timeoutMs)
-    child.stdout.on('data', (chunk) => {
-      stdout += chunk.toString()
-      if (stdout.includes('listening')) child.kill()
-    })
-    child.stderr.on('data', (chunk) => {
-      stderr += chunk.toString()
-    })
-    child.on('exit', (code) => finish(code))
-  })
-}
-
 describe('anchor service hybrid ML-DSA-87', () => {
   it('leaves the index unchanged when no PQ key is configured', async () => {
     const { app } = svc()
@@ -554,40 +508,6 @@ describe('anchor service hybrid ML-DSA-87', () => {
     resetPqProbeForTests()
     setPqProbeFaultForTests('both')
     expect(() => svc()).not.toThrow()
-  })
-
-  it.skipIf(!mlDsa)('exits 2 before listening when the PQ key is configured and the runtime probe fails', async () => {
-    const ed = writeKeyPairFiles(join(dir, 'ed'), 'bin-ed')
-    const pq = writePqKeyPairFiles(join(dir, 'pq'))
-    const tokens = join(dir, 'tokens.json')
-    writeFileSync(tokens, JSON.stringify({ tok: 'acme' }))
-    const port = await freePort()
-    const baseEnv: NodeJS.ProcessEnv = {
-      ...process.env,
-      CONARIUM_ANCHOR_TOKENS: tokens,
-      CONARIUM_ANCHOR_BASE_URL: 'https://anchor.example',
-      CONARIUM_ANCHOR_SIGNING_KEY: ed.privatePath,
-      CONARIUM_ANCHOR_STORE: join(dir, 'store.jsonl'),
-      CONARIUM_ANCHOR_PORT: String(port),
-      CONARIUM_ANCHOR_HOST: '127.0.0.1',
-      CONARIUM_ANCHOR_UPGRADE_MINUTES: '0',
-    }
-    delete baseEnv.CONARIUM_ANCHOR_PQ_SIGNING_KEY
-    delete baseEnv.CONARIUM_ANCHOR_PQ_KEY_ID
-    delete baseEnv.CONARIUM_PQ_PROBE_FAULT
-
-    const classic = await runAnchorBin(baseEnv)
-    expect(classic.stdout).toContain('listening')
-    expect(classic.stdout).toContain('bin-ed')
-
-    const refused = await runAnchorBin({
-      ...baseEnv,
-      CONARIUM_ANCHOR_PQ_SIGNING_KEY: pq.privatePath,
-      CONARIUM_PQ_PROBE_FAULT: 'both',
-    })
-    expect(refused.code).toBe(2)
-    expect(refused.stdout).not.toContain('listening')
-    expect(refused.stderr).toMatch(/unsupported/)
   })
 })
 
