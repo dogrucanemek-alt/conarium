@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.3.13 - receipts get their own signing key; countersign records can carry ML-DSA-87
+
+0.3.12 was not published to npm, so this release also carries its changes;
+they are the last two paragraphs of this section.
+
+Receipts can be signed with their own Ed25519 key, `CONARIUM_RECEIPT_SIGNING_KEY`,
+apart from the audit key. Without it, receipts are signed with the audit key,
+byte for byte as before. A receipt key equal to the audit key, or two signing
+keys under one `keyId`, is refused at start. When `audit.receiptSink` is
+configured, `conarium-doctor` warns if no receipt key is set, or reports a
+failure if `CONARIUM_AUDIT_SIGNING_KEY` is not set either.
+
+`conarium-verify` takes `--legacy-pubkey` for the audit key of a chain that
+moves to the receipt key; after the first receipt signed with a receipt key, an
+audit-key receipt is refused when the audit key is given only as
+`--legacy-pubkey`. The transition point is read from the file, so
+pin such a chain with `--expect-count` and `--expect-last-hash`.
+`conarium-coverage` takes `--receipt-pubkey` and `--legacy-receipt-pubkey`, and
+without them checks receipts against `--pubkey` as before. Vectors `014` and
+`015` run through the Node and the Go verifier.
+
+The console shows the current receipt key and puts the prior ones from
+`CONARIUM_RECEIPT_TRUST_PUBKEYS` in the verify command it prints. It prints that
+command only when each key file it names and its `.keyid` sidecar are ready;
+otherwise it names each file that is not ready.
+
+From 0.3.12: the anchor service can sign each countersign record (submit,
+stamp, upgrade) with ML-DSA-87 as well as Ed25519. It is off unless
+`CONARIUM_ANCHOR_PQ_SIGNING_KEY` points at an ML-DSA-87 private PEM; with the
+variable unset, records are the Ed25519 records they were before. Both
+signatures are over the same bytes. If the key is set and the runtime cannot
+sign and verify ML-DSA-87, the service exits 2 before it listens.
+
+Also from 0.3.12: `conarium-countersign-verify` and the Go verifier take
+`--policy legacy | hybrid-optional | hybrid-required`, default `legacy`; the
+caller names the policy and a record cannot lower it. The Go verifier stays on
+`go 1.22` with no new dependency, and its ML-DSA-87 check is built with Go 1.27
+or newer. Ship the verifiers before any service writes hybrid records.
+`docs/COUNTERSIGN.md` has the record members, the policy table and the rollout
+order. The claims reviews are `docs/claims/reviews/0.3.12.md` and
+`docs/claims/reviews/0.3.13.md`.
+
 ## 0.3.11 - dependencies only
 
 No decision the gate makes changes in this release.
