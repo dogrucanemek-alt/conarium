@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { verifyCommandFor } from './console-receipts.js'
+import { writeKeyPairFiles } from './keys.js'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = join(HERE, '..')
@@ -67,9 +68,19 @@ describe('G11 verify tail-pin UX', () => {
   it('view command pins count+hash so a tail delete is caught', () => {
     const lines = readFileSync(VECTOR, 'utf8').trim().split('\n')
     const pin = { count: 3, lastHash: LAST }
-    const cmd = (
-      verifyCommandFor as (s: string, p?: { count: number; lastHash: string }) => string
-    )('receipts.jsonl', pin)
+    const keyDir = mkdtempSync(join(tmpdir(), 'cnr-g11-key-'))
+    const pair = writeKeyPairFiles(join(keyDir, 'audit-ed25519'), 'vector-key')
+    const prev = process.env.CONARIUM_AUDIT_SIGNING_KEY
+    process.env.CONARIUM_AUDIT_SIGNING_KEY = pair.privatePath
+    let cmd = ''
+    try {
+      cmd = (
+        verifyCommandFor as (s: string, p?: { count: number; lastHash: string }) => string
+      )('receipts.jsonl', pin)
+    } finally {
+      if (prev === undefined) delete process.env.CONARIUM_AUDIT_SIGNING_KEY
+      else process.env.CONARIUM_AUDIT_SIGNING_KEY = prev
+    }
     expect(cmd).toContain('--expect-count 3')
     expect(cmd).toContain(`--expect-last-hash ${LAST}`)
 

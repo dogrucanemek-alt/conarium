@@ -37,7 +37,7 @@ function runDoctor(cwd, { env = {}, args = ['--no-net'] } = {}) {
   const r = spawnSync(process.execPath, [DOCTOR, ...args], {
     cwd,
     encoding: 'utf-8',
-    env: { ...process.env, ...env, CONARIUM_AUDIT_SIGNING_KEY: '', CONARIUM_AUDIT_TRUST_PUBKEYS: '', CONARIUM_MCP_TOKEN: '', ...env },
+    env: { ...process.env, ...env, CONARIUM_AUDIT_SIGNING_KEY: '', CONARIUM_AUDIT_TRUST_PUBKEYS: '', CONARIUM_RECEIPT_SIGNING_KEY: '', CONARIUM_RECEIPT_TRUST_PUBKEYS: '', CONARIUM_MCP_TOKEN: '', ...env },
   })
   return { status: r.status, out: (r.stdout || '') + (r.stderr || '') }
 }

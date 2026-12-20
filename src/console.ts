@@ -11,12 +11,11 @@ import { Audit } from './audit.js'
 import { RateLimiter, clientKey } from './rate_limit.js'
 import { createHandoffStore, createSessionStore } from './console-handoff.js'
 import {
+  consoleReceiptView,
   findReceipt,
   loadReceiptsForConsole,
-  publicPemForPanel,
   tailPinFromReceipts,
   toListItems,
-  verifyCommandFor,
 } from './console-receipts.js'
 import { receiptToView, renderReceiptHtml } from './receipt-view.js'
 import { anchorsPathForSink, classifyReceiptAnchor } from './anchor.js'
@@ -303,10 +302,12 @@ export function createConsoleApp(opts: {
       receipt,
       loaded.sink ? anchorsPathForSink(loaded.sink) : null,
     )
+    const receiptKeys = consoleReceiptView(loaded.sink, tailPinFromReceipts(loaded.receipts))
     const html = renderReceiptHtml(
       receiptToView(receipt, {
-        publicKey: publicPemForPanel(),
-        verify: verifyCommandFor(loaded.sink, tailPinFromReceipts(loaded.receipts)),
+        publicKey: receiptKeys.publicKey,
+        publicKeyCaption: receiptKeys.publicKeyCaption,
+        verify: receiptKeys.verify,
         entries: loaded.receipts.length,
         chainIntegrity: loaded.chain,
         jsonHref: `/api/receipts/${encodeURIComponent(receipt.id)}/raw`,
@@ -328,10 +329,12 @@ export function createConsoleApp(opts: {
       receipt,
       loaded.sink ? anchorsPathForSink(loaded.sink) : null,
     )
+    const receiptKeys = consoleReceiptView(loaded.sink, tailPinFromReceipts(loaded.receipts))
     const html = renderReceiptHtml(
       receiptToView(receipt, {
-        publicKey: publicPemForPanel(),
-        verify: verifyCommandFor(loaded.sink, tailPinFromReceipts(loaded.receipts)),
+        publicKey: receiptKeys.publicKey,
+        publicKeyCaption: receiptKeys.publicKeyCaption,
+        verify: receiptKeys.verify,
         entries: loaded.receipts.length,
         chainIntegrity: loaded.chain,
         jsonHref: `/api/receipts/${encodeURIComponent(receipt.id)}/raw`,

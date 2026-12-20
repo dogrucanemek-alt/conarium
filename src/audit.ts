@@ -5,6 +5,7 @@ import { computeEntryHash, GENESIS_HASH } from './audit-hash.js'
 import {
   loadSigningKey,
   loadTrustStore,
+  resolveReceiptSigningKey,
   signHash,
   verifyHash,
   type SigningKey,
@@ -373,6 +374,8 @@ export class Audit {
   private failClosed: boolean
   private hmacKey?: string
   private signingKey: SigningKey | null
+  /** Receipt signatures: receipt key when configured, otherwise the audit key. */
+  private receiptSigningKey: SigningKey | null
   /** keyId → verify key (current signing pubkey + CONARIUM_AUDIT_TRUST_PUBKEYS). */
   private trustStore: Map<KeyId, VerifyKey>
   private lastHash = GENESIS_HASH
@@ -411,6 +414,7 @@ export class Audit {
     this.failClosed = opts.failClosed ?? true
     this.hmacKey = process.env.CONARIUM_AUDIT_HMAC_KEY
     this.signingKey = loadSigningKey()
+    this.receiptSigningKey = resolveReceiptSigningKey(this.signingKey)
     this.trustStore = loadTrustStore(this.signingKey)
     // Fail fast at boot — do not wait for the first log() to discover missing keys.
     this.requireSigningCapability()
@@ -432,10 +436,10 @@ export class Audit {
       // mismatch would blow up on the request path (log → writeReceipt). Catch
       // it at configuration time: if receiptSink is on and Ed25519 is missing,
       // fail before the server comes up.
-      if (!this.signingKey) {
+      if (!this.receiptSigningKey) {
         throw new Error(
           'Audit: receiptSink is configured but no Ed25519 signing key is available — ' +
-            'receipts require CONARIUM_AUDIT_SIGNING_KEY (HMAC is not sufficient for receipts). ' +
+            'receipts require CONARIUM_RECEIPT_SIGNING_KEY or CONARIUM_AUDIT_SIGNING_KEY (HMAC is not sufficient for receipts). ' +
             'Set the key or remove receiptSink from config.',
         )
       }
@@ -634,10 +638,10 @@ export class Audit {
     // Defensive: the constructor requires Ed25519 for receipts; this second
     // layer stops an unsigned receipt from being produced silently on a path
     // that skipped the configuration check (e.g. a subclass).
-    if (!this.signingKey) {
+    if (!this.receiptSigningKey) {
       throw new Error(
         'Audit: cannot write receipt without an Ed25519 signing key — ' +
-          'receipts require CONARIUM_AUDIT_SIGNING_KEY (HMAC is not sufficient).',
+          'receipts require CONARIUM_RECEIPT_SIGNING_KEY or CONARIUM_AUDIT_SIGNING_KEY (HMAC is not sufficient).',
       )
     }
     // Another process may have appended since this instance loaded the tail.
@@ -648,7 +652,7 @@ export class Audit {
       prevHash: this.receiptLastHash,
     }
     const input = entryToReceiptInput(entry, this.receiptMeta ?? {})
-    const receipt = buildReceipt(input, chain, this.signingKey)
+    const receipt = buildReceipt(input, chain, this.receiptSigningKey)
 
     try {
       appendFileSync(this.receiptSink!, JSON.stringify(receipt) + '\n')

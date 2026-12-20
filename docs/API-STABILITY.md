@@ -64,8 +64,8 @@ No dates. Shipping 1.0 is a decision, not a document.
 | `conarium` | `--config <path>` (default `conarium.config.json`) | experimental — stdio MCP entry |
 | `conarium-init` | `--out` `--force` `--no-keys` `--help` | experimental |
 | `conarium-doctor` | `--config` `--no-net` `--help` | experimental |
-| `conarium-verify` | `--pubkey` (repeatable) `--anchor-check` `--require-head-anchor` `--anchors` `--expect-seq-from` `--expect-count` `--expect-last-hash` `--strict` `--json` `--help` | **candidate** (exit codes + flags in RECEIPT-SPEC) |
-| `conarium-coverage` | `--pubkey` `--receipts` `--expect-seq-from` `--allow-gaps` `--json` `--help` | experimental |
+| `conarium-verify` | `--pubkey` (repeatable) `--legacy-pubkey` (repeatable) `--anchor-check` `--require-head-anchor` `--anchors` `--expect-seq-from` `--expect-count` `--expect-last-hash` `--strict` `--json` `--help` | **candidate** (exit codes + flags in RECEIPT-SPEC) |
+| `conarium-coverage` | `--pubkey` `--receipt-pubkey` `--legacy-receipt-pubkey` `--receipts` `--expect-seq-from` `--allow-gaps` `--json` `--help` | experimental |
 | `conarium-reconcile` | `--before` `--after` `--receipts` `--skew` `--profile` `--json` `--json-v2` `--result-v2` `--help` | experimental |
 | `conarium-stamp` | `--sidecar` `--json` `--help` | experimental |
 | `conarium-anchor-upgrade` | `<anchors.jsonl>` | experimental |

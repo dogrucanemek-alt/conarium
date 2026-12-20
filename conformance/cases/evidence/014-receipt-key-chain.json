@@ -1,0 +1,18 @@
+{
+  "id": "evidence/014-receipt-key-chain",
+  "regime": "conformance",
+  "profile": "GACS-D1",
+  "claim": "receipts",
+  "harness": "verify",
+  "receipt": "test-vectors/014-receipt-key-chain/receipts.jsonl",
+  "verifyArgs": [
+    "--pubkey",
+    "KEYS/receipt-vector-key.pub.pem",
+    "--legacy-pubkey",
+    "KEYS/vector-key.pub.pem"
+  ],
+  "expectExit": 0,
+  "rationale": "An audit-key receipt followed by a receipt-key receipt. The chain verifies across the receipt-key transition.",
+  "doesNotTest": "That a receipt signed with the audit key after the transition is accepted; that the records were correct when created.",
+  "sourceVector": "test-vectors/manifest.json#014-receipt-key-chain"
+}

@@ -12,7 +12,7 @@
  * "verified" field with no target we can verify becomes a vessel for a future lie.
  */
 import { createHash, randomBytes } from 'crypto'
-import { type SigningKey, signHash } from './keys.js'
+import { type SigningKey, type VerifyKey, signHash, verifyHash } from './keys.js'
 import type { ActorAssurance } from './tokens.js'
 
 export const RECEIPT_VERSION = 'conarium-receipt/0.4' as const
@@ -299,7 +299,7 @@ function assertSigningAllowed(key: SigningKey | null): void {
   if (key) return
   if (process.env.CONARIUM_AUDIT_UNSIGNED === '1') return
   throw new Error(
-    'buildReceipt: refusing to produce an unsigned receipt — set CONARIUM_AUDIT_SIGNING_KEY (Ed25519) or CONARIUM_AUDIT_HMAC_KEY, or explicitly CONARIUM_AUDIT_UNSIGNED=1',
+    'buildReceipt: refusing to produce an unsigned receipt — set CONARIUM_RECEIPT_SIGNING_KEY or CONARIUM_AUDIT_SIGNING_KEY (Ed25519), or explicitly CONARIUM_AUDIT_UNSIGNED=1',
   )
 }
 
@@ -500,4 +500,54 @@ export function verifyReceiptChain(receipts: unknown[]): ReceiptChainCheck {
     prevSeq = rec.chain.seq
   }
   return { ok: true, entries }
+}
+
+export type ReceiptSignatureCheck =
+  | { ok: true }
+  | { ok: false; receiptId: string; reason: string }
+
+/**
+ * Verify receipt signatures with a chain-position transition boundary.
+ * `receiptKeys` are the current receipt trust set. `legacyKeys` may sign
+ * receipts only until the first receipt signed by a current receipt key.
+ * After that boundary, a receipt signed with a legacy (audit) key is refused.
+ */
+export function verifyReceiptSignaturesWithTransition(
+  receipts: Receipt[],
+  receiptKeys: VerifyKey[],
+  legacyKeys: VerifyKey[] = [],
+): ReceiptSignatureCheck {
+  const current = new Map(receiptKeys.map((k) => [k.keyId, k]))
+  const legacy = new Map(legacyKeys.map((k) => [k.keyId, k]))
+  let seenReceiptKey = false
+  for (const r of receipts) {
+    const id = r.id || `seq:${r.chain?.seq}`
+    if (!r.sig) return { ok: false, receiptId: id, reason: 'missing sig' }
+    if (r.sig.alg !== 'Ed25519') {
+      return { ok: false, receiptId: id, reason: `unsupported sig.alg ${r.sig.alg}` }
+    }
+    const keyId = r.sig.keyId
+    let key = current.get(keyId)
+    if (key) {
+      seenReceiptKey = true
+    } else if (!seenReceiptKey && legacy.has(keyId)) {
+      key = legacy.get(keyId)
+    } else if (seenReceiptKey && legacy.has(keyId)) {
+      return {
+        ok: false,
+        receiptId: id,
+        reason: `audit-key receipt after the receipt-key transition (keyId ${keyId})`,
+      }
+    } else {
+      return { ok: false, receiptId: id, reason: `unknown keyId ${keyId}` }
+    }
+    if (!key) return { ok: false, receiptId: id, reason: `unknown keyId ${keyId}` }
+    if (receiptHash(r) !== r.chain.hash) {
+      return { ok: false, receiptId: id, reason: 'hash mismatch' }
+    }
+    if (!verifyHash(key, r.chain.hash, r.sig.value)) {
+      return { ok: false, receiptId: id, reason: 'signature cryptographically invalid' }
+    }
+  }
+  return { ok: true }
 }

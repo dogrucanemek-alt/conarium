@@ -1,0 +1,18 @@
+{
+  "id": "evidence/015-audit-key-after-transition",
+  "regime": "conformance",
+  "profile": "GACS-D1",
+  "claim": "receipts",
+  "harness": "verify",
+  "receipt": "test-vectors/015-audit-key-after-transition/receipts.jsonl",
+  "verifyArgs": [
+    "--pubkey",
+    "KEYS/receipt-boundary-key.pub.pem",
+    "--legacy-pubkey",
+    "KEYS/audit-boundary-key.pub.pem"
+  ],
+  "expectExit": 13,
+  "rationale": "A receipt-key receipt followed by an audit-key receipt. After the transition boundary the audit-key receipt is refused.",
+  "doesNotTest": "That a mixed chain of audit-key receipts then receipt-key receipts is accepted; that the records were correct when created.",
+  "sourceVector": "test-vectors/manifest.json#015-audit-key-after-transition"
+}

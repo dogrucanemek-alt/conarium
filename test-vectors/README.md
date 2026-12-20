@@ -1,7 +1,7 @@
 # Conarium Receipt — conformance vectors
 
 Frozen inputs and expected results for anyone implementing or checking a
-Conarium Receipt verifier. Thirteen cases, one public key, one manifest.
+Conarium Receipt verifier. Fifteen cases, four public keys, one manifest.
 
 A specification that cannot be implemented from the document alone is a blog
 post. These vectors are the difference.
@@ -60,6 +60,8 @@ exit code. Nothing else is required — no network, no server, no account.
 | 011-destination-declared | 0.4 receipt, destination `operator-declared` | 0 |
 | 012-mixed-chain | One 0.3 receipt then one 0.4 receipt; the chain verifies | 0 |
 | 013-disclosure-keys-omitted | 0.4 receipt, `disclosure` is `undeclared` but `hash`/`bytes` are omitted, not `null` | 20 |
+| 014-receipt-key-chain | Audit-key receipt then receipt-key receipt; `--pubkey` is the receipt key and `--legacy-pubkey` is the audit key | 0 |
+| 015-audit-key-after-transition | Receipt-key receipt then audit-key receipt; the audit-key receipt after the transition is refused | 13 |
 
 Exit codes are the ones in [RECEIPT-SPEC.md](../docs/RECEIPT-SPEC.md); the
 drift guard in `test/spec_exitcode_drift.mjs` keeps the two in sync.
@@ -79,8 +81,8 @@ right, so the expectation was corrected rather than the behaviour.
 
 ## JCS vectors — [`jcs/`](jcs/)
 
-The thirteen cases above are ASCII-keyed with integer and string values, so a
-naive sorted-key serialiser reproduces all thirteen hashes. That is still true
+The fifteen cases above are ASCII-keyed with integer and string values, so a
+naive sorted-key serialiser reproduces all fifteen hashes. That is still true
 and is not a defect in them: a receipt body *cannot* carry a float or a
 non-ASCII key. Its only numbers are `chain.seq`, `masking.pii` and
 `outcome.rows`.
@@ -106,11 +108,12 @@ that the vendored fixtures are Apache-2.0 and not ours.
 
 ## The key, and why the private half is not here
 
-`keys/vector-key.pub.pem` is published. The private half is not, and will not
-be. A private key committed to a public repository is a private key that has
-leaked, no matter how loudly the filename shouts otherwise — this project has
-already had one near miss with exactly that, and the rule that came out of it
-holds here too.
+`keys/vector-key.pub.pem`, `keys/receipt-vector-key.pub.pem`,
+`keys/audit-boundary-key.pub.pem` and `keys/receipt-boundary-key.pub.pem` are
+published. The private halves are not, and will not be. A private key committed
+to a public repository is a private key that has leaked, no matter how loudly
+the filename shouts otherwise — this project has already had one near miss with
+exactly that, and the rule that came out of it holds here too.
 
 The cost is that you cannot byte-compare your *signatures* against ours. That
 matters less than it sounds: signing is RFC 8032, implemented correctly by

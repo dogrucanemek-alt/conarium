@@ -33,6 +33,7 @@ var metaV3 = map[string]bool{"protocol": true, "operator-declared": true, "undec
 type options struct {
 	target         string
 	pubkeys        []string
+	legacyPubkeys  []string
 	countersign    bool
 	inclusion      string
 	pubkeyPq       string
@@ -47,7 +48,7 @@ type options struct {
 }
 
 func printUsage() {
-	fmt.Fprintln(os.Stderr, "Usage: verify <file|dir> --pubkey <path> [--pubkey <path2> ...] [--expect-seq-from N] [--expect-count N] [--expect-last-hash sha256:…] [--strict] [--json]")
+	fmt.Fprintln(os.Stderr, "Usage: verify <file|dir> --pubkey <path> [--pubkey <path2> ...] [--legacy-pubkey <path> ...] [--expect-seq-from N] [--expect-count N] [--expect-last-hash sha256:…] [--strict] [--json]")
 	fmt.Fprintln(os.Stderr, "       verify --countersign <record.json> --pubkey <path> [--pubkey-pq <path>] [--policy legacy|hybrid-optional|hybrid-required] [--inclusion <proof.json>]")
 	fmt.Fprintln(os.Stderr, "       verify --pq-capability")
 }
@@ -91,6 +92,12 @@ func parseArgs(argv []string) (options, error) {
 				return o, err
 			}
 			o.pubkeys = append(o.pubkeys, p)
+		case "--legacy-pubkey":
+			p, err := need()
+			if err != nil {
+				return o, err
+			}
+			o.legacyPubkeys = append(o.legacyPubkeys, p)
 		case "--countersign":
 			o.countersign = true
 		case "--pubkey-pq":
@@ -653,6 +660,10 @@ func schemaOk(r map[string]any) string {
 }
 
 func verifySig(keys map[string]ed25519.PublicKey, receipt map[string]any) string {
+	return verifySigWithLegacy(keys, nil, false, receipt)
+}
+
+func verifySigWithLegacy(keys map[string]ed25519.PublicKey, legacy map[string]ed25519.PublicKey, seenReceiptKey bool, receipt map[string]any) string {
 	sig, ok := asMap(receipt["sig"])
 	if !ok {
 		return "missing sig"
@@ -662,6 +673,16 @@ func verifySig(keys map[string]ed25519.PublicKey, receipt map[string]any) string
 	}
 	keyID, _ := asString(sig["keyId"])
 	pk, ok := keys[keyID]
+	if !ok && legacy != nil {
+		if seenReceiptKey {
+			if _, legacyHit := legacy[keyID]; legacyHit {
+				return fmt.Sprintf("audit-key receipt after the receipt-key transition (keyId %s)", keyID)
+			}
+		} else if lpk, legacyHit := legacy[keyID]; legacyHit {
+			pk = lpk
+			ok = true
+		}
+	}
 	if !ok {
 		return fmt.Sprintf("unknown keyId %s", keyID)
 	}
@@ -695,6 +716,14 @@ func runReceipts(opts options) int {
 	if code != 0 {
 		return fail(code, msg, opts.jsonOut, nil)
 	}
+	var legacyKeys map[string]ed25519.PublicKey
+	if len(opts.legacyPubkeys) > 0 {
+		legacyKeys, code, msg = loadPubkeys(opts.legacyPubkeys)
+		if code != 0 {
+			return fail(code, msg, opts.jsonOut, nil)
+		}
+	}
+	seenReceiptKey := false
 	if len(receipts) == 0 {
 		if opts.expectCount != nil {
 			return fail(11, fmt.Sprintf("count mismatch: expected %d receipt(s), found 0", *opts.expectCount), opts.jsonOut, nil)
@@ -752,8 +781,15 @@ func runReceipts(opts options) int {
 		if opts.expectSeqFrom != nil && i == 0 && seq != *opts.expectSeqFrom {
 			return fail(12, fmt.Sprintf("seq start mismatch at %s: expected %d, got %d", where, *opts.expectSeqFrom, seq), opts.jsonOut, map[string]any{"index": i})
 		}
-		if err := verifySig(keys, receipt); err != "" {
+		if err := verifySigWithLegacy(keys, legacyKeys, seenReceiptKey, receipt); err != "" {
 			return fail(13, fmt.Sprintf("signature invalid at %s: %s", where, err), opts.jsonOut, map[string]any{"index": i})
+		}
+		if sig, ok := asMap(receipt["sig"]); ok {
+			if keyID, ok := asString(sig["keyId"]); ok {
+				if _, hit := keys[keyID]; hit {
+					seenReceiptKey = true
+				}
+			}
 		}
 		prevHash = stored
 		prevSeq = &seq
