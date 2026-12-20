@@ -418,6 +418,8 @@ given as `--pubkey`. After the first signed audit line, every later line must
 carry `sig`.
 A mixed receipt chain is verified with `--pubkey` for the receipt key and
 `--legacy-pubkey` for each audit key that signed receipts before the split.
+The split is read from the file, so pin such a chain with `--expect-count` and
+`--expect-last-hash`.
 
 ### Where this sits among similar projects
 

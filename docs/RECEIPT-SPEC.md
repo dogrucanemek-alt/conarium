@@ -916,7 +916,12 @@ resistance is calendar-grade, not Bitcoin-final.
 - Transition: receipts signed with the audit key remain valid until the first
   receipt signed with a current receipt key. After that position, an audit-key
   receipt is refused when the audit key is given as `--legacy-pubkey`. A key given
-  as `--pubkey` is current at every position.
+  as `--pubkey` is current at every position. The transition point is read from
+  the file itself: a file that ends before the first receipt signed with a receipt
+  key, or holds only audit-key receipts, verifies under `--legacy-pubkey`. Pin such
+  a chain with `--expect-count` and `--expect-last-hash`, which the console adds to
+  the command it prints when it has a pin; a receipt count or last-hash mismatch
+  is then refused (exit 11).
 - Contiguity: after the first audit line that carries `sig`, every later line must
   also carry `sig` (absence → corrupt). Foreign `keyId` OK if in the trust store.
 - HMAC (`CONARIUM_AUDIT_HMAC_KEY` → audit `signature` field) remains for backwards compatibility with `scripts/audit-chain-check.mjs`
