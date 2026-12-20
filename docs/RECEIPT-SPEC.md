@@ -898,8 +898,10 @@ resistance is calendar-grade, not Bitcoin-final.
   audit key replaces that entry in the map; a different key under that `keyId`
   then fails the check of existing audit signatures.
 - Receipt private key path: `CONARIUM_RECEIPT_SIGNING_KEY` (optional). When unset,
-  receipts are signed with the audit key, byte for byte as before, and
-  `conarium-doctor` warns naming `CONARIUM_RECEIPT_SIGNING_KEY`.
+  receipts are signed with the audit key, byte for byte as before. When
+  `audit.receiptSink` is configured, `conarium-doctor` warns naming
+  `CONARIUM_RECEIPT_SIGNING_KEY`, or reports a failure if
+  `CONARIUM_AUDIT_SIGNING_KEY` is not set either.
 - Receipt `keyId` sidecar: `<pem-path>.keyid`, or `CONARIUM_RECEIPT_KEY_ID`
 - Receipt trust store: `CONARIUM_RECEIPT_TRUST_PUBKEYS` is read by the console,
   which adds those prior receipt keys to the printed verify command. The verifiers

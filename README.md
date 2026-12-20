@@ -390,7 +390,9 @@ anchoring endpoint you have to trust would defeat the purpose of anchoring.
 Signing is fail-closed: set `CONARIUM_AUDIT_SIGNING_KEY` and/or
 `CONARIUM_AUDIT_HMAC_KEY`, or explicitly `CONARIUM_AUDIT_UNSIGNED=1` for throwaway setups.
 Receipts are signed with `CONARIUM_RECEIPT_SIGNING_KEY` when that variable is set;
-otherwise they keep using the audit key, and `conarium-doctor` warns. The two keys
+otherwise they keep using the audit key. When `audit.receiptSink` is
+configured, `conarium-doctor` warns about this, or reports a failure if
+`CONARIUM_AUDIT_SIGNING_KEY` is not set either. The two keys
 must be distinct (SPKI DER) and must not share a `keyId`.
 A receipt trust-list key whose public key equals an audit key is left out of
 the receipt `--pubkey` list, even when the two keyIds differ.
@@ -409,7 +411,8 @@ The console prints the verify command only when each named key file and its
 keys. When it prints no command, it names a keyId clash first if there is one,
 then each file that is not ready and, when one content can satisfy every
 signing key that expects that file and the console holds that private half,
-what to write in it. A chain that
+what to write in it. A `.keyid` sidecar it could not read, such as one another
+process holds open, is named with the error and no content. A chain that
 spans receipt keys verifies when every receipt key is
 given as `--pubkey`. After the first signed audit line, every later line must
 carry `sig`.
