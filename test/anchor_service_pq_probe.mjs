@@ -61,7 +61,7 @@ function runAnchorBin(env, timeoutMs = 8000) {
     }, timeoutMs)
     child.stdout.on('data', (chunk) => {
       stdout += chunk.toString()
-      if (stdout.includes('listening')) child.kill()
+      if (stdout.includes('listening') && stdout.includes('bin-ed')) child.kill()
     })
     child.stderr.on('data', (chunk) => {
       stderr += chunk.toString()

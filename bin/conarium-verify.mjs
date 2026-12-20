@@ -7,6 +7,7 @@
  *
  * Usage:
  *   conarium-verify <file|dir> --pubkey <path> [--pubkey <path2> ...]
+ *                   [--legacy-pubkey <path> ...]
  *                   [--anchor-check] [--require-head-anchor] [--expect-seq-from N]
  *                   [--expect-count N] [--expect-last-hash sha256:…] [--strict] [--json]
  *
@@ -94,7 +95,7 @@ export { canonicalize, receiptHash }
 function usage(msg) {
   if (msg) console.error(msg)
   console.error(
-    'Usage: conarium-verify <file|dir> --pubkey <path> [--pubkey <path2> ...] [--anchor-check] [--require-head-anchor] [--anchors <path>] [--expect-seq-from N] [--expect-count N] [--expect-last-hash sha256:…] [--strict] [--json]',
+    'Usage: conarium-verify <file|dir> --pubkey <path> [--pubkey <path2> ...] [--legacy-pubkey <path> ...] [--anchor-check] [--require-head-anchor] [--anchors <path>] [--expect-seq-from N] [--expect-count N] [--expect-last-hash sha256:…] [--strict] [--json]',
   )
 }
 
@@ -102,6 +103,7 @@ function parseArgs(argv) {
   const out = {
     target: null,
     pubkeys: [],
+    legacyPubkeys: [],
     anchorCheck: false,
     requireHeadAnchor: false,
     anchorsPath: null,
@@ -118,6 +120,10 @@ function parseArgs(argv) {
       const p = args.shift()
       if (!p) throw new Error('--pubkey requires a path')
       out.pubkeys.push(p)
+    } else if (a === '--legacy-pubkey') {
+      const p = args.shift()
+      if (!p) throw new Error('--legacy-pubkey requires a path')
+      out.legacyPubkeys.push(p)
     } else if (a === '--anchor-check') {
       out.anchorCheck = true
     } else if (a === '--require-head-anchor') {
@@ -472,13 +478,20 @@ function decodeCanonicalBase64(s) {
   return buf
 }
 
-function verifySig(keys, receipt) {
+function verifySig(keys, receipt, opts = {}) {
   if (!receipt.sig || typeof receipt.sig !== 'object') {
     return 'missing sig'
   }
   if (receipt.sig.alg !== 'Ed25519') return `unsupported sig.alg ${receipt.sig.alg}`
-  const pk = keys.get(receipt.sig.keyId)
-  if (!pk) return `unknown keyId ${receipt.sig.keyId}`
+  const keyId = receipt.sig.keyId
+  let pk = keys.get(keyId)
+  if (!pk && opts.legacyKeys) {
+    if (opts.seenReceiptKey && opts.legacyKeys.has(keyId)) {
+      return `audit-key receipt after the receipt-key transition (keyId ${keyId})`
+    }
+    if (!opts.seenReceiptKey) pk = opts.legacyKeys.get(keyId)
+  }
+  if (!pk) return `unknown keyId ${keyId}`
   const sigBuf = decodeCanonicalBase64(receipt.sig.value)
   if (!sigBuf) return 'signature is not canonical base64'
   try {
@@ -553,6 +566,15 @@ async function main(argv = process.argv.slice(2)) {
     fail(keyResult.code, keyResult.error, opts.json)
   }
   const { keys } = keyResult
+  let legacyKeys = new Map()
+  if (opts.legacyPubkeys.length > 0) {
+    const legacyResult = loadVerifyKeys(opts.legacyPubkeys)
+    if (legacyResult.error) {
+      fail(legacyResult.code, legacyResult.error, opts.json)
+    }
+    legacyKeys = legacyResult.keys
+  }
+  let seenReceiptKey = false
 
   let anchorRows = []
   if (opts.anchorCheck) {
@@ -677,10 +699,11 @@ async function main(argv = process.argv.slice(2)) {
       )
     }
 
-    const sigErr = verifySig(keys, receipt)
+    const sigErr = verifySig(keys, receipt, { legacyKeys, seenReceiptKey })
     if (sigErr) {
       fail(13, `signature invalid at ${where}: ${sigErr}`, opts.json, { index: i, file })
     }
+    if (receipt.sig && keys.has(receipt.sig.keyId)) seenReceiptKey = true
 
     if (opts.anchorCheck) {
       if (receipt.anchor === null || receipt.anchor === undefined) {

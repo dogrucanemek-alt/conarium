@@ -128,6 +128,28 @@
         "--pubkey",
         "KEYS/vector-key.pub.pem"
       ]
+    },
+    {
+      "name": "014-receipt-key-chain",
+      "description": "An audit-key receipt followed by a receipt-key receipt. The chain verifies when the receipt key is current and the audit key is legacy.",
+      "exitCode": 0,
+      "args": [
+        "--pubkey",
+        "KEYS/receipt-vector-key.pub.pem",
+        "--legacy-pubkey",
+        "KEYS/vector-key.pub.pem"
+      ]
+    },
+    {
+      "name": "015-audit-key-after-transition",
+      "description": "A receipt-key receipt followed by an audit-key receipt. After the transition boundary the audit-key receipt is refused.",
+      "exitCode": 13,
+      "args": [
+        "--pubkey",
+        "KEYS/receipt-boundary-key.pub.pem",
+        "--legacy-pubkey",
+        "KEYS/audit-boundary-key.pub.pem"
+      ]
     }
   ]
 }

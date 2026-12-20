@@ -184,6 +184,17 @@ describe('renderReceiptHtml', () => {
     expect(html).not.toMatch(/destination güvenli|destination safe|verified destination/i)
   })
 
+  it('the shown public key is labelled as the current receipt key', () => {
+    const r = sampleReceipt(1, RECEIPT_GENESIS_HASH, 'allow')
+    const view = receiptToView(r, {
+      publicKey: '-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA\n-----END PUBLIC KEY-----',
+    })
+    view.signature = { alg: 'Ed25519', keyId: 'cnr-receipt', meaning: true }
+    const html = renderReceiptHtml(view)
+    expect(html).toContain('Current receipt key')
+    expect(html).not.toMatch(/>Public key</)
+  })
+
   it('undeclared destination is named, not invented', () => {
     const r = sampleReceipt(1, RECEIPT_GENESIS_HASH, 'allow')
     const html = renderReceiptHtml(receiptToView(r))

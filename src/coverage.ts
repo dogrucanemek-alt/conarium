@@ -11,7 +11,7 @@
  * not only in a comment.
  */
 import { createHash } from 'crypto'
-import { ulid, canonicalize, receiptHash, type Receipt } from './receipt.js'
+import { ulid, canonicalize, verifyReceiptSignaturesWithTransition, type Receipt } from './receipt.js'
 import { type SigningKey, signHash, type VerifyKey, verifyHash } from './keys.js'
 
 export const COVERAGE_VERSION = 'conarium-coverage/0.2' as const
@@ -260,19 +260,7 @@ export function verifyCoverageSignature(d: CoverageDeclaration, key: VerifyKey):
 export function verifyReceiptSignatures(
   receipts: Receipt[],
   keys: VerifyKey[],
+  legacyKeys: VerifyKey[] = [],
 ): { ok: true } | { ok: false; receiptId: string; reason: string } {
-  const byId = new Map(keys.map((k) => [k.keyId, k]))
-  for (const r of receipts) {
-    const id = r.id || `seq:${r.chain?.seq}`
-    if (!r.sig) return { ok: false, receiptId: id, reason: 'missing sig' }
-    const key = byId.get(r.sig.keyId)
-    if (!key) return { ok: false, receiptId: id, reason: `unknown keyId ${r.sig.keyId}` }
-    if (receiptHash(r) !== r.chain.hash) {
-      return { ok: false, receiptId: id, reason: 'hash mismatch' }
-    }
-    if (!verifyHash(key, r.chain.hash, r.sig.value)) {
-      return { ok: false, receiptId: id, reason: 'signature cryptographically invalid' }
-    }
-  }
-  return { ok: true }
+  return verifyReceiptSignaturesWithTransition(receipts, keys, legacyKeys)
 }

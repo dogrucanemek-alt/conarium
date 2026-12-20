@@ -176,7 +176,7 @@ merely *who* it is, and the coverage declaration's rule that absence is reported
 ## Verifier
 
 ```
-conarium-verify <file|dir> --pubkey <path> [--pubkey <path2>] [--anchor-check] [--require-head-anchor] [--expect-seq-from N] [--expect-count N] [--expect-last-hash sha256:…] [--strict] [--json]
+conarium-verify <file|dir> --pubkey <path> [--pubkey <path2>] [--legacy-pubkey <path>] [--anchor-check] [--require-head-anchor] [--expect-seq-from N] [--expect-count N] [--expect-last-hash sha256:…] [--strict] [--json]
 ```
 
 `--expect-count` / `--expect-last-hash` are **opt-in tail pins**. Without them,
@@ -347,7 +347,14 @@ carry different meanings, and a reader who cannot tell "declared empty" from
 `model` and `client` are required from v0.3 onward; `disclosure` and
 `destination` from v0.4. An older receipt that lacks them is valid at its own
 version — the version field decides which rows apply, which is why a v0.3
-receipt in a v0.4 chain still verifies (`012-mixed-chain`).
+receipt in a v0.4 chain still verifies (`012-mixed-chain`). A chain that starts
+with receipts signed by the audit key and continues with receipts signed by the
+receipt key verifies when the verifier is given the receipt key as `--pubkey`
+and the audit key as `--legacy-pubkey` (`014-receipt-key-chain`). After the first
+receipt signed by the receipt key, a later receipt signed by the audit key is
+refused when the audit key is given as `--legacy-pubkey`
+(`015-audit-key-after-transition`). A key given as `--pubkey` is current at every
+position.
 
 `sig` is deliberately not in this table. A receipt without a signature is a
 well-formed receipt that cannot be trusted — exit **13**, not 20.
@@ -431,8 +438,8 @@ the preimages, and `test/spec_jcs_class.mjs` measures all of it on every run:
 **What is still a limit.** The number vectors are a sample: 3,000 lines of the
 reference's 100,000,000, of which the first 2,168 are its deliberate
 edge-case block and the rest are drawn from its pseudorandom stream. The space
-of IEEE-754 doubles is not covered and cannot be. Separately, the thirteen
-*receipt* vectors are unchanged and still exercise none of this — matching
+of IEEE-754 doubles is not covered and cannot be. Separately, the fifteen
+*receipt* vectors still exercise none of this — matching
 their hashes demonstrates what it always did, no more.
 
 ⚠️ One consequence worth stating plainly, because it is the case most likely to
@@ -457,8 +464,8 @@ conclude the format leaves it open.
 ## Conformance vectors
 
 A specification that cannot be implemented from the document alone is a blog
-post. [`test-vectors/`](../test-vectors/) is the difference: thirteen frozen cases,
-the public key, and a machine-readable manifest.
+post. [`test-vectors/`](../test-vectors/) is the difference: fifteen frozen cases,
+the public keys, and a machine-readable manifest.
 
 ```
 npm run test:vectors
@@ -482,8 +489,15 @@ your own key.
 ## Coverage declaration (one-sided)
 
 ```
-conarium-coverage <declaration.json> --pubkey <path> [--receipts <receipts.jsonl>] [--expect-seq-from N] [--allow-gaps] [--json]
+conarium-coverage <declaration.json> --pubkey <path> [--receipts <receipts.jsonl>] [--receipt-pubkey <path>] [--legacy-receipt-pubkey <path>] [--expect-seq-from N] [--allow-gaps] [--json]
 ```
+
+`--pubkey` is the trust set for the coverage declaration itself.
+`--receipt-pubkey` is the trust set for current receipt signatures when
+`--receipts` is given; if it is omitted, those receipts are checked against
+`--pubkey`, so an older invocation keeps working. `--legacy-receipt-pubkey` is
+the trust set for receipts signed with the audit key before the first receipt
+signed with a current receipt key.
 
 A signed declaration over a period and the declared scope (`policy.allowTables`):
 is the receipt chain contiguous, which declared objects have recorded access and
@@ -875,11 +889,36 @@ resistance is calendar-grade, not Bitcoin-final.
 ## Key material
 
 - Algorithm: Ed25519 (Node `crypto`, no extra dependency)
-- Private key path: `CONARIUM_AUDIT_SIGNING_KEY`
-- `keyId` sidecar: `<pem-path>.keyid` (UTF-8 single line), or `CONARIUM_AUDIT_KEY_ID`
-- Trust store (rotation): `CONARIUM_AUDIT_TRUST_PUBKEYS` — comma/semicolon-separated
-  public PEM paths (each with `.keyid`). Current signing pubkey is always included.
+- Audit private key path: `CONARIUM_AUDIT_SIGNING_KEY`
+- Audit `keyId` sidecar: `<pem-path>.keyid` (UTF-8 single line), or `CONARIUM_AUDIT_KEY_ID`
+- Audit trust store (rotation): `CONARIUM_AUDIT_TRUST_PUBKEYS` — comma/semicolon-separated
+  public PEM paths (each with `.keyid`). The loader adds the current audit signing
+  pubkey and the listed keys. It does not add the receipt key itself, and it does
+  not check the role of a listed key. A listed key whose `keyId` equals the current
+  audit key replaces that entry in the map; a different key under that `keyId`
+  then fails the check of existing audit signatures.
+- Receipt private key path: `CONARIUM_RECEIPT_SIGNING_KEY` (optional). When unset,
+  receipts are signed with the audit key, byte for byte as before, and
+  `conarium-doctor` warns naming `CONARIUM_RECEIPT_SIGNING_KEY`.
+- Receipt `keyId` sidecar: `<pem-path>.keyid`, or `CONARIUM_RECEIPT_KEY_ID`
+- Receipt trust store: `CONARIUM_RECEIPT_TRUST_PUBKEYS` is read by the console,
+  which adds those prior receipt keys to the printed verify command. The verifiers
+  take the key sets as flags: in `conarium-verify`, `--pubkey` and `--legacy-pubkey`
+  for receipts; in `conarium-coverage`, `--pubkey` for the declaration,
+  `--receipt-pubkey` for current receipt keys (only when it is omitted are receipts
+  checked against `--pubkey`) and `--legacy-receipt-pubkey` for the audit-key
+  receipts before the transition, given separately.
+- A configured receipt key whose SPKI DER equals the audit key is refused at start.
+  Two different keys that share a `keyId` are refused at start only for the two
+  signing keys (receipt and audit).
+- Transition: receipts signed with the audit key remain valid until the first
+  receipt signed with a current receipt key. After that position, an audit-key
+  receipt is refused when the audit key is given as `--legacy-pubkey`. A key given
+  as `--pubkey` is current at every position.
 - Contiguity: after the first audit line that carries `sig`, every later line must
   also carry `sig` (absence → corrupt). Foreign `keyId` OK if in the trust store.
 - HMAC (`CONARIUM_AUDIT_HMAC_KEY` → audit `signature` field) remains for backwards compatibility with `scripts/audit-chain-check.mjs`
 - No signing key and no `CONARIUM_AUDIT_UNSIGNED=1` → production refuses to write (fail-closed)
+- HMAC may sign audit entries. Receipts still require an Ed25519 key: the receipt
+  key if configured, otherwise the audit Ed25519 key. The receipt key alone does
+  not satisfy the audit signing requirement.

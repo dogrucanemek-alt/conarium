@@ -7,7 +7,9 @@
  *
  * Usage:
  *   conarium-coverage <declaration.json> --pubkey <path>
- *                     [--receipts <receipts.jsonl>] [--json]
+ *                     [--receipts <receipts.jsonl>]
+ *                     [--receipt-pubkey <path> ...] [--legacy-receipt-pubkey <path> ...]
+ *                     [--json]
  *
  * Exit codes (design §6):
  *   0  declaration signature valid (+ consistent with receipts if given), chain contiguous
@@ -86,12 +88,12 @@ export { canonicalize, coverageHash }
 function usage(msg) {
   if (msg) console.error(msg)
   console.error(
-    'Usage: conarium-coverage <declaration.json> --pubkey <path> [--receipts <receipts.jsonl>] [--expect-seq-from N] [--allow-gaps] [--json]',
+    'Usage: conarium-coverage <declaration.json> --pubkey <path> [--receipts <receipts.jsonl>] [--receipt-pubkey <path> ...] [--legacy-receipt-pubkey <path> ...] [--expect-seq-from N] [--allow-gaps] [--json]',
   )
 }
 
 function parseArgs(argv) {
-  const out = { target: null, pubkeys: [], receiptsPath: null, json: false, allowGaps: false, expectSeqFrom: null }
+  const out = { target: null, pubkeys: [], receiptPubkeys: [], legacyReceiptPubkeys: [], receiptsPath: null, json: false, allowGaps: false, expectSeqFrom: null }
   const args = [...argv]
   while (args.length) {
     const a = args.shift()
@@ -99,6 +101,14 @@ function parseArgs(argv) {
       const p = args.shift()
       if (!p) throw new Error('--pubkey requires a path')
       out.pubkeys.push(p)
+    } else if (a === '--receipt-pubkey') {
+      const p = args.shift()
+      if (!p) throw new Error('--receipt-pubkey requires a path')
+      out.receiptPubkeys.push(p)
+    } else if (a === '--legacy-receipt-pubkey') {
+      const p = args.shift()
+      if (!p) throw new Error('--legacy-receipt-pubkey requires a path')
+      out.legacyReceiptPubkeys.push(p)
     } else if (a === '--receipts') {
       const p = args.shift()
       if (!p) throw new Error('--receipts requires a path')
@@ -224,14 +234,24 @@ function schemaOk(d) {
   return null
 }
 
-function verifyReceiptSig(keys, receipt) {
+function verifyReceiptSig(keys, receipt, opts = {}) {
   const id = receipt.id || `seq:${receipt.chain?.seq}`
   if (!receipt.sig || typeof receipt.sig !== 'object') {
     return { id, error: 'missing sig' }
   }
   if (receipt.sig.alg !== 'Ed25519') return { id, error: `unsupported sig.alg ${receipt.sig.alg}` }
-  const pk = keys.get(receipt.sig.keyId)
-  if (!pk) return { id, error: `unknown keyId ${receipt.sig.keyId}` }
+  const keyId = receipt.sig.keyId
+  let pk = keys.get(keyId)
+  if (!pk && opts.legacyKeys) {
+    if (opts.seenReceiptKey && opts.legacyKeys.has(keyId)) {
+      return { id, error: `audit-key receipt after the receipt-key transition (keyId ${keyId})` }
+    }
+    if (!opts.seenReceiptKey) pk = opts.legacyKeys.get(keyId)
+  }
+  if (!pk) {
+    const role = opts.receiptRole ? 'receipt key' : 'key'
+    return { id, error: `unknown ${role}Id ${keyId}` }
+  }
   try {
     if (receipt.chain?.hash && receiptHash(receipt) !== receipt.chain.hash) {
       return { id, error: 'hash mismatch' }
@@ -419,8 +439,26 @@ async function main(argv = process.argv.slice(2)) {
     if (recResult.error) {
       fail(recResult.code, recResult.error, opts.json)
     }
+    const receiptRole = opts.receiptPubkeys.length > 0
+    const receiptKeyResult = loadVerifyKeys(receiptRole ? opts.receiptPubkeys : opts.pubkeys)
+    if (receiptKeyResult.error) {
+      fail(receiptKeyResult.code, receiptKeyResult.error, opts.json)
+    }
+    let legacyReceiptKeys = new Map()
+    if (opts.legacyReceiptPubkeys.length > 0) {
+      const legacyResult = loadVerifyKeys(opts.legacyReceiptPubkeys)
+      if (legacyResult.error) {
+        fail(legacyResult.code, legacyResult.error, opts.json)
+      }
+      legacyReceiptKeys = legacyResult.keys
+    }
+    let seenReceiptKey = false
     for (const receipt of recResult.receipts) {
-      const sigFail = verifyReceiptSig(keys, receipt)
+      const sigFail = verifyReceiptSig(receiptKeyResult.keys, receipt, {
+        legacyKeys: legacyReceiptKeys,
+        seenReceiptKey,
+        receiptRole,
+      })
       if (sigFail) {
         fail(
           13,
@@ -429,6 +467,7 @@ async function main(argv = process.argv.slice(2)) {
           { receiptId: sigFail.id },
         )
       }
+      if (receipt.sig && receiptKeyResult.keys.has(receipt.sig.keyId)) seenReceiptKey = true
     }
     const crossErr = crossCheck(d, recResult.receipts)
     if (crossErr) {

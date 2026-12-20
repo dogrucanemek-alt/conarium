@@ -99,38 +99,46 @@ export async function bootDemo(opts: { keep?: boolean } = {}): Promise<DemoSessi
 
   const dir = mkdtempSync(join(tmpdir(), 'conarium-demo-'))
   const keys = writeKeyPairFiles(join(dir, 'audit-ed25519'), 'demo')
+  const receiptKeys = writeKeyPairFiles(join(dir, 'receipt-ed25519'), 'demo-receipt')
   const prevSigning = process.env.CONARIUM_AUDIT_SIGNING_KEY
+  const prevReceipt = process.env.CONARIUM_RECEIPT_SIGNING_KEY
   process.env.CONARIUM_AUDIT_SIGNING_KEY = keys.privatePath
+  process.env.CONARIUM_RECEIPT_SIGNING_KEY = receiptKeys.privatePath
+
+  const restoreDemoKeys = () => {
+    if (prevSigning === undefined) delete process.env.CONARIUM_AUDIT_SIGNING_KEY
+    else process.env.CONARIUM_AUDIT_SIGNING_KEY = prevSigning
+    if (prevReceipt === undefined) delete process.env.CONARIUM_RECEIPT_SIGNING_KEY
+    else process.env.CONARIUM_RECEIPT_SIGNING_KEY = prevReceipt
+  }
 
   const config = buildDemoConfig(dir)
   let deps: ConariumDeps
   try {
     deps = await bootDeps(config)
   } catch (err) {
-    if (prevSigning === undefined) delete process.env.CONARIUM_AUDIT_SIGNING_KEY
-    else process.env.CONARIUM_AUDIT_SIGNING_KEY = prevSigning
+    restoreDemoKeys()
     throw err
   }
 
   const connector = deps.connectors.find((c): c is DemoConnector => c instanceof DemoConnector)
   if (!connector) {
     deps.audit.close()
-    if (prevSigning === undefined) delete process.env.CONARIUM_AUDIT_SIGNING_KEY
-    else process.env.CONARIUM_AUDIT_SIGNING_KEY = prevSigning
+    restoreDemoKeys()
     throw new Error('demo connector was not installed')
   }
 
   const server = buildServer(deps)
   const receiptsPath = config.audit!.receiptSink!
   const auditPath = config.audit!.sink!
-  const verifyCommand = demoVerifyCommand(receiptsPath, keys.publicPath)
+  const verifyCommand = demoVerifyCommand(receiptsPath, receiptKeys.publicPath)
   const keep = Boolean(opts.keep)
   let stopped = false
 
   return {
     dir,
     keep,
-    publicKeyPath: keys.publicPath,
+    publicKeyPath: receiptKeys.publicPath,
     receiptsPath,
     auditPath,
     verifyCommand,
@@ -142,8 +150,7 @@ export async function bootDemo(opts: { keep?: boolean } = {}): Promise<DemoSessi
       stopped = true
       for (const conn of deps.connectors) await conn.disconnect().catch(() => {})
       deps.audit.close()
-      if (prevSigning === undefined) delete process.env.CONARIUM_AUDIT_SIGNING_KEY
-      else process.env.CONARIUM_AUDIT_SIGNING_KEY = prevSigning
+      restoreDemoKeys()
       if (keep) {
         console.error(verifyCommand)
         return

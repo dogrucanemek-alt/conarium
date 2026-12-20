@@ -82,10 +82,19 @@ try {
   if (privateKeys.length) fail(`pakette OZEL ANAHTAR var: ${privateKeys.join(', ')}`)
   else pass('pakette tek bir ozel anahtar yok (yalnizca *.pub.pem)')
 
-  const publicKey = files.filter((f) => f.endsWith('vector-key.pub.pem') || f.endsWith('vector-key.pub.pem.keyid'))
-  if (publicKey.length !== 2) {
-    fail(`vektor ACIK anahtari ve keyid yan dosyasi pakette olmali (bulunan: ${publicKey.length}) — yoksa dogrulayici her vektore 13 der`)
-  } else pass('vektorlerin acik anahtari + keyid yan dosyasi yerinde')
+  const publicKey = files.filter((f) =>
+    f === 'test-vectors/keys/vector-key.pub.pem' ||
+    f === 'test-vectors/keys/vector-key.pub.pem.keyid' ||
+    f === 'test-vectors/keys/receipt-vector-key.pub.pem' ||
+    f === 'test-vectors/keys/receipt-vector-key.pub.pem.keyid' ||
+    f === 'test-vectors/keys/audit-boundary-key.pub.pem' ||
+    f === 'test-vectors/keys/audit-boundary-key.pub.pem.keyid' ||
+    f === 'test-vectors/keys/receipt-boundary-key.pub.pem' ||
+    f === 'test-vectors/keys/receipt-boundary-key.pub.pem.keyid',
+  )
+  if (publicKey.length !== 8) {
+    fail(`vektor ACIK anahtarlari ve keyid yan dosyalari pakette olmali (bulunan: ${publicKey.length}) — yoksa dogrulayici her vektore 13 der`)
+  } else pass('vektorlerin acik anahtarlari + keyid yan dosyalari yerinde')
 
   // ⛔ KARA LISTE DEGIL, BEYAZ LISTE. Ayni sinif hata bugun UC kez cikti:
   // examples/_keys (ozel anahtar) → kapatildi · test-vectors ozel anahtari →

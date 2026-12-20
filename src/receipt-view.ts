@@ -46,6 +46,7 @@ export interface ReceiptView {
   signature: { alg: string; keyId: string; meaning: boolean } | null
   signatureAbsentNote?: string
   publicKey: string | null
+  publicKeyCaption?: string
   verify: string
   anchor: ReceiptViewAnchor | null
   jsonHref?: string
@@ -141,6 +142,7 @@ export function proofToView(proof: ProofLike): ReceiptView {
 
 export interface ReceiptToViewExtras {
   publicKey?: string | null
+  publicKeyCaption?: string
   verify?: string
   entries?: number
   chainIntegrity?: ReceiptChainCheck
@@ -200,6 +202,7 @@ export function receiptToView(receipt: Receipt, extras: ReceiptToViewExtras = {}
       : null,
     signatureAbsentNote: receipt.sig ? undefined : 'could not be produced',
     publicKey: extras.publicKey ?? null,
+    publicKeyCaption: extras.publicKeyCaption,
     verify: extras.verify ?? 'npx conarium-verify <receipts.jsonl> --pubkey <key.pub.pem>',
     anchor: receipt.anchor
       ? {
@@ -328,10 +331,12 @@ function innerHtml(view: ReceiptView, localId: string): string {
   </dl>
   ${
     view.publicKey
-      ? `<p class="muted">Public key</p>
+      ? `<p class="muted">${esc(view.publicKeyCaption || 'Current receipt key')}</p>
   <div class="row"><button type="button" data-copy-from="pubkey">Copy</button></div>
   <pre id="pubkey">${esc(view.publicKey)}</pre>`
-      : ''
+      : view.publicKeyCaption && view.publicKeyCaption !== 'Current receipt key'
+        ? `<p class="muted">${esc(view.publicKeyCaption)}</p>`
+        : ''
   }`
       : `<p>No signature.${view.signatureAbsentNote ? ` ${esc(view.signatureAbsentNote)}` : ''}</p>`
   }

@@ -114,6 +114,11 @@ Sondan kesmeyi tek başına göremez: kalan zincir tutarlıdır, yalnızca kısa
 npx conarium-init
 
 export CONARIUM_AUDIT_SIGNING_KEY=./audit-ed25519.pem
+# Optional but recommended: a distinct Ed25519 key for receipts.
+# export CONARIUM_RECEIPT_SIGNING_KEY=./receipt-ed25519.pem
+# conarium-init writes only the audit pair. Make the receipt pair separately
+# (private PEM, `.pub.pem`, and `.keyid` sidecars); `writeKeyPairFiles` in this
+# package writes that layout.
 
 # init writes keys and config, not receipts: your own audit file does not exist
 # until the gateway has served a query. The three commands below therefore run
@@ -271,7 +276,8 @@ names the fields), and the two snapshots come from
 
 ```bash
 # One-sided: signed coverage declaration over a period + declared scope
-npx conarium-coverage ./declaration.json --pubkey ./audit-ed25519.pub.pem --receipts ./receipts.jsonl
+npx conarium-coverage ./declaration.json --pubkey ./audit-ed25519.pub.pem --receipt-pubkey ./receipt-ed25519.pub.pem --receipts ./receipts.jsonl
+# receipt-ed25519.pub.pem is not written by conarium-init; make that pair separately.
 
 # Two-sided: reconcile the DB's own per-role query counters against receipts.
 # Snapshots come from pg_stat_statements (scripts/pg-snapshot.sql), taken at
@@ -347,7 +353,7 @@ in the contract, **not shipped yet**.
 ### Implementing the format yourself
 
 The receipt is meant to outlive this implementation, so it ships with
-conformance vectors — thirteen frozen cases plus a machine-readable manifest in
+conformance vectors — fifteen frozen cases plus a machine-readable manifest in
 [`test-vectors/`](test-vectors/):
 
 ```bash
@@ -383,8 +389,32 @@ anchoring endpoint you have to trust would defeat the purpose of anchoring.
 
 Signing is fail-closed: set `CONARIUM_AUDIT_SIGNING_KEY` and/or
 `CONARIUM_AUDIT_HMAC_KEY`, or explicitly `CONARIUM_AUDIT_UNSIGNED=1` for throwaway setups.
-Key rotation: keep prior public PEMs in `CONARIUM_AUDIT_TRUST_PUBKEYS` (`,` / `;`
-separated). After the first signed audit line, every later line must carry `sig`.
+Receipts are signed with `CONARIUM_RECEIPT_SIGNING_KEY` when that variable is set;
+otherwise they keep using the audit key, and `conarium-doctor` warns. The two keys
+must be distinct (SPKI DER) and must not share a `keyId`.
+A receipt trust-list key whose public key equals an audit key is left out of
+the receipt `--pubkey` list, even when the two keyIds differ.
+Key rotation: `CONARIUM_AUDIT_TRUST_PUBKEYS` keeps prior audit public PEMs for
+the audit chain. `CONARIUM_RECEIPT_TRUST_PUBKEYS` gives the console the prior
+receipt public PEMs it adds to the printed verify command (`,` / `;` separated).
+When `CONARIUM_RECEIPT_SIGNING_KEY` is set, that key's public half is the current
+receipt key; without a signing key, the first readable key in
+`CONARIUM_RECEIPT_TRUST_PUBKEYS` that is not the audit key is the current one,
+and if only the audit key remains the console prints no command. The audit key
+follows the same rule: when `CONARIUM_AUDIT_SIGNING_KEY` is set, its public half
+is the current audit key, and keys in `CONARIUM_AUDIT_TRUST_PUBKEYS` follow it;
+without an audit signing key, the first readable key in that list is current.
+The console prints the verify command only when each named key file and its
+`.keyid` sidecar are ready and no two keys share a keyId with different public
+keys. When it prints no command, it names a keyId clash first if there is one,
+then each file that is not ready and, when one content can satisfy every
+signing key that expects that file and the console holds that private half,
+what to write in it. A chain that
+spans receipt keys verifies when every receipt key is
+given as `--pubkey`. After the first signed audit line, every later line must
+carry `sig`.
+A mixed receipt chain is verified with `--pubkey` for the receipt key and
+`--legacy-pubkey` for each audit key that signed receipts before the split.
 
 ### Where this sits among similar projects
 
@@ -497,6 +527,8 @@ npm i @conarium-ai/core
 # 2. Write a fail-closed skeleton (config + Ed25519 pair + .keyid sidecars)
 npx conarium-init
 export CONARIUM_AUDIT_SIGNING_KEY="$PWD/audit-ed25519.pem"
+# export CONARIUM_RECEIPT_SIGNING_KEY="$PWD/receipt-ed25519.pem"
+# conarium-init writes only the audit pair; make the receipt pair separately.
 
 # 3. Check the install before trusting it. Until step 4 points the config at a
 #    reachable DSN, doctor reports the placeholder host unreachable and exits 1.

@@ -17,6 +17,9 @@
  *   CONARIUM_ANCHOR_KEY_ID       — optional override; else read sidecar
  *   CONARIUM_ANCHOR_PQ_SIGNING_KEY — ML-DSA-87 private PEM for a hybrid countersign
  *   CONARIUM_ANCHOR_PQ_KEY_ID    — optional; must equal the id derived from that public key
+ *   CONARIUM_RECEIPT_SIGNING_KEY — path to Ed25519 private PEM for receipts
+ *   CONARIUM_RECEIPT_KEY_ID      — optional override; else read sidecar
+ *   CONARIUM_RECEIPT_TRUST_PUBKEYS — comma/semicolon-separated receipt public PEM paths
  */
 import {
   generateKeyPairSync,
@@ -181,6 +184,59 @@ export function loadAnchorSigningKey(): SigningKey {
   })
 }
 
+const RECEIPT_KEY_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/
+
+export function assertReceiptKeyId(keyId: string): void {
+  if (!RECEIPT_KEY_ID_RE.test(keyId)) {
+    throw new Error(`loadReceiptSigningKey: malformed key id ${JSON.stringify(keyId)}`)
+  }
+}
+
+export function publicKeySpkiDer(key: KeyObject): Buffer {
+  const publicKey = key.type === 'public' ? key : createPublicKey(key)
+  return publicKey.export({ type: 'spki', format: 'der' }) as Buffer
+}
+
+/** Receipt signing key. Missing env is not an error: receipts then use the audit key. */
+export function loadReceiptSigningKey(): SigningKey | null {
+  const path = process.env.CONARIUM_RECEIPT_SIGNING_KEY
+  if (!path) return null
+  const loaded = loadSigningKeyFrom(path, {
+    keyId: process.env.CONARIUM_RECEIPT_KEY_ID,
+    pathEnv: 'CONARIUM_RECEIPT_SIGNING_KEY',
+    keyIdEnv: 'CONARIUM_RECEIPT_KEY_ID',
+  })
+  assertReceiptKeyId(loaded.keyId)
+  return loaded
+}
+
+export function assertDistinctRoleKeys(auditKey: SigningKey | null, receiptKey: SigningKey | null): void {
+  if (!auditKey || !receiptKey) return
+  const auditDer = publicKeySpkiDer(auditKey.privateKey)
+  const receiptDer = publicKeySpkiDer(receiptKey.privateKey)
+  if (auditDer.equals(receiptDer)) {
+    throw new Error(
+      'CONARIUM_RECEIPT_SIGNING_KEY is the same key as CONARIUM_AUDIT_SIGNING_KEY (SPKI DER); receipt and audit keys must be distinct',
+    )
+  }
+  if (auditKey.keyId === receiptKey.keyId) {
+    throw new Error(
+      `CONARIUM_RECEIPT_KEY_ID and the audit keyId are both "${auditKey.keyId}"; two different keys must not share a keyId`,
+    )
+  }
+}
+
+/**
+ * Key that signs receipts: the receipt key when configured, otherwise the audit key.
+ * A configured receipt key that collides with the audit key is refused.
+ */
+export function resolveReceiptSigningKey(auditKey: SigningKey | null): SigningKey | null {
+  const receiptKey = loadReceiptSigningKey()
+  if (!receiptKey) return auditKey
+  assertDistinctRoleKeys(auditKey, receiptKey)
+  return receiptKey
+}
+
 export function loadVerifyKeys(paths: string[]): VerifyKey[] {
   if (paths.length === 0) {
     throw new Error('loadVerifyKeys: at least one public-key path is required')
@@ -262,6 +318,39 @@ export function loadTrustStore(signingKey: SigningKey | null = null): Map<KeyId,
     })
   }
   const extraPaths = parseTrustPubkeyPaths()
+  if (extraPaths.length > 0) {
+    for (const vk of loadVerifyKeys(extraPaths)) {
+      map.set(vk.keyId, vk)
+    }
+  }
+  return map
+}
+
+/** Parse CONARIUM_RECEIPT_TRUST_PUBKEYS (`,` or `;` separated). Empty → []. */
+export function parseReceiptTrustPubkeyPaths(
+  envValue: string | undefined = process.env.CONARIUM_RECEIPT_TRUST_PUBKEYS,
+): string[] {
+  if (!envValue) return []
+  return envValue
+    .split(/[,;]/)
+    .map(s => s.trim())
+    .filter(s => s.length > 0)
+}
+
+/**
+ * Trust store for receipt signatures. The audit trust store is a different set:
+ * a receipt key has no audit authority, and an audit key has no receipt authority
+ * once a receipt key is configured.
+ */
+export function loadReceiptTrustStore(receiptKey: SigningKey | null = null): Map<KeyId, VerifyKey> {
+  const map = new Map<KeyId, VerifyKey>()
+  if (receiptKey) {
+    map.set(receiptKey.keyId, {
+      keyId: receiptKey.keyId,
+      publicKey: createPublicKey(receiptKey.privateKey),
+    })
+  }
+  const extraPaths = parseReceiptTrustPubkeyPaths()
   if (extraPaths.length > 0) {
     for (const vk of loadVerifyKeys(extraPaths)) {
       map.set(vk.keyId, vk)

@@ -478,11 +478,19 @@ if (config) {
   // 6. Receipts need an Ed25519 key
   const receiptSink = config.audit?.receiptSink
   const signingKeyPath = envSet('CONARIUM_AUDIT_SIGNING_KEY')
-  if (receiptSink && !signingKeyPath) {
+  const receiptKeyPath = envSet('CONARIUM_RECEIPT_SIGNING_KEY')
+  if (receiptSink && !signingKeyPath && !receiptKeyPath) {
     fail(
       'Receipt signing key',
-      'audit.receiptSink is configured but CONARIUM_AUDIT_SIGNING_KEY is not set',
-      'Receipts require Ed25519 (HMAC is not sufficient). Set the key, or remove receiptSink.',
+      'audit.receiptSink is configured but neither CONARIUM_RECEIPT_SIGNING_KEY nor CONARIUM_AUDIT_SIGNING_KEY is set',
+      'Receipts require Ed25519 (HMAC is not sufficient). Set CONARIUM_RECEIPT_SIGNING_KEY, or CONARIUM_AUDIT_SIGNING_KEY, or remove receiptSink.',
+    )
+  }
+  if (receiptSink && signingKeyPath && !receiptKeyPath) {
+    warn(
+      'Receipt signing key',
+      'CONARIUM_RECEIPT_SIGNING_KEY is not set; receipts are signed with the audit key',
+      'Set CONARIUM_RECEIPT_SIGNING_KEY to a distinct Ed25519 key so a receipt signature and an audit signature cannot be confused.',
     )
   }
 
@@ -588,6 +596,67 @@ if (config) {
         }
       } catch (e) {
         fail('Signing key', `unreadable or not a private key: ${e.message}`, 'The file must be a PEM-encoded Ed25519 private key.')
+      }
+    }
+  }
+}
+
+// 8b. Receipt signing key — distinct from the audit key when both are set
+{
+  const receiptPath = envSet('CONARIUM_RECEIPT_SIGNING_KEY')
+  const auditPath = envSet('CONARIUM_AUDIT_SIGNING_KEY')
+  if (receiptPath) {
+    const resolved = resolve(process.cwd(), receiptPath)
+    if (!existsSync(resolved)) {
+      fail('Receipt signing key', `CONARIUM_RECEIPT_SIGNING_KEY points at a missing file: ${resolved}`, 'Check the path. The value is read as a FILE path, not as key material.')
+    } else {
+      try {
+        const pem = readFileSync(resolved, 'utf-8')
+        const key = createPrivateKey(pem)
+        if (key.asymmetricKeyType !== 'ed25519') {
+          fail('Receipt signing key', `expected Ed25519, found ${key.asymmetricKeyType}`, 'Generate an Ed25519 key pair.')
+        } else {
+          const sidecar = `${resolved}.keyid`
+          const envId = envSet('CONARIUM_RECEIPT_KEY_ID')
+          const sidecarId = existsSync(sidecar) ? readFileSync(sidecar, 'utf-8').trim() : ''
+          const keyId = envId || sidecarId
+          if (!keyId) {
+            fail('Receipt signing key', `missing keyId — set CONARIUM_RECEIPT_KEY_ID or create ${resolved}.keyid`, 'The verifier selects a receipt key by keyId.')
+          } else if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(keyId)) {
+            fail('Receipt signing key', `malformed key id ${JSON.stringify(keyId)}`, 'Use a key id of letters, digits, dot, underscore, colon or hyphen.')
+          } else {
+            ok('Receipt signing key', `Ed25519 private key at ${resolved} (keyId ${keyId})`)
+          }
+          if (auditPath && existsSync(resolve(process.cwd(), auditPath))) {
+            try {
+              const auditPem = readFileSync(resolve(process.cwd(), auditPath), 'utf-8')
+              const auditKey = createPrivateKey(auditPem)
+              const auditDer = createPublicKey(auditKey).export({ type: 'spki', format: 'der' })
+              const receiptDer = createPublicKey(key).export({ type: 'spki', format: 'der' })
+              if (Buffer.compare(auditDer, receiptDer) === 0) {
+                fail(
+                  'Receipt signing key',
+                  'CONARIUM_RECEIPT_SIGNING_KEY is the same key as CONARIUM_AUDIT_SIGNING_KEY',
+                  'Generate a distinct Ed25519 pair for receipts.',
+                )
+              } else {
+                const auditSidecar = `${resolve(process.cwd(), auditPath)}.keyid`
+                const auditId = envSet('CONARIUM_AUDIT_KEY_ID') || (existsSync(auditSidecar) ? readFileSync(auditSidecar, 'utf-8').trim() : '')
+                if (auditId && keyId && auditId === keyId) {
+                  fail(
+                    'Receipt signing key',
+                    `audit and receipt keys share keyId "${keyId}"`,
+                    'Give the receipt key a different keyId from the audit key.',
+                  )
+                }
+              }
+            } catch {
+              // Audit key errors are reported in the signing-key block above.
+            }
+          }
+        }
+      } catch (e) {
+        fail('Receipt signing key', `unreadable or not a private key: ${e.message}`, 'The file must be a PEM-encoded Ed25519 private key.')
       }
     }
   }
