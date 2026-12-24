@@ -142,7 +142,7 @@
     "@jazzer.js/core": "^4.0.0",
     "@types/express": "^5.0.6",
     "@types/node": "^26.6.5",
-    "fast-check": "^4.10.2",
+    "fast-check": "^5.0.1",
     "supertest": "^7.3.1",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
